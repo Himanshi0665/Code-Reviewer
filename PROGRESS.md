@@ -1,8 +1,31 @@
 # Progress
 
 ## Current status
-- **Done:** Sub-phase 0.1 (Project skeleton)
-- **Next:** Sub-phase 0.2 (Configuration)
+- **Done:** Sub-phase 0.2 (Configuration)
+- **Next:** Sub-phase 0.3 (Logging)
+
+## Open questions
+- **For Sub-phase 1.1:** should `analysis_server` import `reviewer/config.py`, or read
+  `WORKSPACE_DIR` on its own to stay independent of the reviewer (D3)? Not decided yet.
+
+## Sub-phase 0.2: Configuration (done)
+What works now:
+- `reviewer/config.py`: `Settings` (pydantic-settings) with every key from Section 7.
+  - **No key is required at load time.** Every key has a default, so anything (e.g. the
+    Code Analysis server) can load settings without GitHub tokens.
+  - `settings.require("KEY")` returns the value or raises `ConfigError("Missing required setting: KEY (add it to .env)")`.
+    Each feature calls it when it runs: `GITHUB_READ_TOKEN` in fetch_pr, `LLM_MODEL` and the
+    API key in the LLM factory, `GITHUB_WRITE_TOKEN` in the publisher (only when not dry-run).
+  - `settings.require_llm_api_key()` requires `GROQ_API_KEY` or `GEMINI_API_KEY` depending on `LLM_PROVIDER`.
+  - `load_settings()` turns invalid values (bad provider, `MAX_AGENT_ROUNDS < 1`, bad
+    `owner/repo`, unknown key in `.env`) into a short `ConfigError`. It never includes input values.
+  - Tokens and keys are `SecretStr`: hidden in `repr()`/logs; read with `.get_secret_value()`.
+  - `ALLOWED_REPOS` is comma-separated (`NoDecode` + validator). Empty `KEY=` in `.env` means "use the default".
+- `.env.example` with every key, no real values.
+- `tests/test_config.py`: 18 tests passing.
+- `.claude/settings.json`: Claude Code commit/PR attribution turned off for this project.
+
+Open problems: none.
 
 ## Sub-phase 0.1: Project skeleton (done)
 What works now:
