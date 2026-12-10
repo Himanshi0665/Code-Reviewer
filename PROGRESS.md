@@ -1,12 +1,26 @@
 # Progress
 
 ## Current status
-- **Done:** Sub-phase 0.2 (Configuration)
-- **Next:** Sub-phase 0.3 (Logging)
+- **Done:** Sub-phase 0.3 (Logging)
+- **Next:** Sub-phase 0.4 (Test setup and sample project)
 
 ## Open questions
-- **For Sub-phase 1.1:** should `analysis_server` import `reviewer/config.py`, or read
-  `WORKSPACE_DIR` on its own to stay independent of the reviewer (D3)? Not decided yet.
+- **For Sub-phase 1.1:** should `analysis_server` import from `reviewer` (`reviewer/config.py`
+  for `WORKSPACE_DIR`, `reviewer/logging_setup.py` for logging), or have its own small
+  versions to stay independent of the reviewer (D3)? Not decided yet.
+
+## Sub-phase 0.3: Logging (done)
+What works now:
+- `reviewer/logging_setup.py`: `setup_logging(level="INFO")` sends all logs to **stderr**
+  (never stdout) with the format `time LEVEL logger.name: message`.
+  Safe to call twice: replaces only its own handler.
+- `RedactingFormatter` replaces credentials with `[REDACTED]` in the final log text,
+  including tracebacks: GitHub tokens (`ghp_`, `github_pat_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
+  prefixes from GitHub's token-formats docs), Groq `gsk_`, Gemini `AIza`, `Bearer <token>`,
+  and credentials in URLs (`https://user:token@host`). Patterns only, not exact values.
+- `tests/test_logging.py`: 14 tests (32 total passing). Proof of stderr-only uses a real subprocess.
+- Lesson: in tests, call `setup_logging()` in the test body, not a fixture. pytest's `capsys`
+  stream is active only during the test body, and the handler stores `sys.stderr` when created.
 
 ## Sub-phase 0.2: Configuration (done)
 What works now:
