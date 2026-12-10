@@ -1,13 +1,30 @@
 # Progress
 
 ## Current status
-- **Done:** Sub-phase 0.3 (Logging)
-- **Next:** Sub-phase 0.4 (Test setup and sample project)
+- **Done:** Sub-phase 0.4 (Test setup and sample project)
+- **Next:** Sub-phase 0.5 (Docs check and version pinning)
 
 ## Open questions
 - **For Sub-phase 1.1:** should `analysis_server` import from `reviewer` (`reviewer/config.py`
   for `WORKSPACE_DIR`, `reviewer/logging_setup.py` for logging), or have its own small
   versions to stay independent of the reviewer (D3)? Not decided yet.
+- **For Sub-phase 1.3:** ruff looks for config (`pyproject.toml`, `ruff.toml`) in parent
+  folders of the files it checks. If we add `[tool.ruff]` to our `pyproject.toml`, it could
+  change how ruff analyzes the sample project (and maybe checkouts in `WORKSPACE_DIR`).
+  Decide how `run_lint` controls which config ruff uses. For now, our own code is linted with
+  `uv run ruff check reviewer analysis_server tests --exclude tests/fixtures`.
+
+## Sub-phase 0.4: Test setup and sample project (done)
+What works now:
+- pytest config in `pyproject.toml` (`[tool.pytest]`, native TOML, pytest 9+): `testpaths = ["tests"]`,
+  `norecursedirs` skips `fixtures` (the sample code is never collected or run), `-ra`.
+- `tests/fixtures/sample_project/`: `db.py`, `client.py`, `pricing.py`, `tests/test_pricing.py`.
+  Planted issues, confirmed by running bandit and ruff: B608 (`db.py:8`), B113 (`client.py:10`),
+  F401 (`client.py:3`), E722 (`client.py:13`). `apply_discount` has tests; `find_user`,
+  `fetch_price`, `final_price` do not. `final_price` calls `fetch_price` (cross-file) and `apply_discount`.
+  Full list in the fixture's `README.md`.
+- `tests/test_sample_project.py`: the fixture's files exist and parse with `ast` (never imported).
+- 37 tests passing.
 
 ## Sub-phase 0.3: Logging (done)
 What works now:

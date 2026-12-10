@@ -20,6 +20,14 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["analysis_server", "reviewer"]
 
+[tool.pytest]
+testpaths = ["tests"]
+# "fixtures" holds sample code that is analyzed, never run, so pytest must not
+# collect it. Setting norecursedirs replaces pytest's default list, so the main
+# defaults are repeated here.
+norecursedirs = ["fixtures", ".*", "build", "dist", "venv", "*.egg"]
+addopts = ["-ra"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
