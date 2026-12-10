@@ -1,0 +1,21 @@
+# Secrets
+.env
+
+# Cloned PR checkouts (WORKSPACE_DIR)
+workspace/
+
+# Virtual environment
+.venv/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+
+# Build output
+dist/
+build/
+*.egg-info/
