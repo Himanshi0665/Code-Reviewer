@@ -2,8 +2,8 @@
 
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
-- **Done:** Sub-phase 1.3 (`run_lint`)
-- **Next:** Sub-phase 1.4 (`get_changed_functions`)
+- **Done:** Sub-phases 1.1–1.4 (latest: `get_changed_functions`)
+- **Next:** Sub-phase 1.5 (`find_callers`)
 
 ## Open questions
 - None.
@@ -26,11 +26,37 @@
   (e.g. mutable default arguments). No style rules (ruff 0.17.7's 407 defaults include import order
   and other noise). No S rules: bandit covers security, so no duplicate findings. A fixed list does not
   change when ruff's defaults change.
+- **1.4, `get_changed_functions` rules (approved):** a syntax error raises `AnalysisError` (one file,
+  nothing useful to return; unlike the scanners' `errors` list). A nested line goes to the **innermost**
+  function only. Decorator lines are part of the function (`start_line` = first decorator). `kind` is
+  `function | method` and `is_async` is separate, because an async method is both.
+- **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
+  in the plan first, or asked about during the build; never only reported at the end.
 
 ## Known limitations
 - **Check-then-open race (path safety):** a path is checked and then opened. In theory, a link
   could be swapped between the check and the open. This needs someone who can already write
   inside our workspace. Mitigation: `read_code` opens the checked real path, not the original string.
+
+## Sub-phase 1.4: `get_changed_functions` (done)
+What works now:
+- `analysis_server/analyzers/functions.py`: `get_changed_functions(workspace, repo_dir, file, lines)`
+  parses the file with `ast.parse()` (never imported or run, D15) and maps each line to the innermost
+  `def` / `async def` around it.
+- Schemas: `ChangedFunction` (name, qualified_name like `Cart.total` or `outer.inner`, kind
+  `function|method`, is_async, start_line, end_line, changed_lines), `ChangedFunctionsResult`
+  (file, functions sorted by start_line, lines_outside_functions).
+- Method = a `def` directly in a class body (also inside an `if`/`try` there). A `def` inside a method
+  is a function (`Cart.refresh.helper`). Lambdas count as their enclosing function. Class-body and
+  module-level lines go to `lines_outside_functions`.
+- Input checks: `.py` only, `resolve_file()` path safety, 1 MB limit (same as `read_code`), UTF-8
+  (BOM allowed), lines must be a non-empty list of ints >= 1 (duplicates removed), a line past the
+  end raises. Line counting matches Python's parser (only `\n`, `\r\n`, `\r` end a line).
+- Errors: syntax / indentation errors and null bytes (all `SyntaxError` in 3.12) give
+  "Syntax error in 'x.py' at line N: ..."; very deep nesting (`MemoryError` / `RecursionError` from
+  the parser) gives "too deeply nested". The tree walk itself is iterative, so it cannot overflow.
+- `tests/test_functions.py`: 42 tests. Checked by breaking the code: outermost-instead-of-innermost
+  fails 5 tests, ignoring decorators 1, losing method status inside `if` 1. 193 tests total, 0 skipped.
 
 ## Sub-phase 1.3: `run_lint` (done)
 What works now:

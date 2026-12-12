@@ -67,3 +67,25 @@ class LintResult(BaseModel):
 
     issues: list[LintIssue]
     errors: list[ScanFileError]
+
+
+class ChangedFunction(BaseModel):
+    """A function (or method) that contains at least one of the given lines."""
+
+    name: str = Field(description="The function's own name, e.g. total")
+    qualified_name: str = Field(description="Name with its classes/parent functions, e.g. Cart.total")
+    kind: Literal["function", "method"] = Field(description="method = defined directly in a class")
+    is_async: bool = Field(description="True for 'async def'")
+    start_line: int = Field(ge=1, description="First line, including decorators")
+    end_line: int = Field(ge=1)
+    changed_lines: list[int] = Field(description="The given lines inside this function (innermost only)")
+
+
+class ChangedFunctionsResult(BaseModel):
+    """Result of get_changed_functions()."""
+
+    file: str = Field(description="Path relative to the repository, as given by the caller")
+    functions: list[ChangedFunction] = Field(description="Sorted by start_line")
+    lines_outside_functions: list[int] = Field(
+        description="Given lines not inside any function (module level or class body)"
+    )
