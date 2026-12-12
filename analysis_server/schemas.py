@@ -89,3 +89,27 @@ class ChangedFunctionsResult(BaseModel):
     lines_outside_functions: list[int] = Field(
         description="Given lines not inside any function (module level or class body)"
     )
+
+
+class Caller(BaseModel):
+    """One place where a function with the given name is called (matched by name only)."""
+
+    file: str = Field(description="Path relative to the repository (forward slashes)")
+    line: int = Field(ge=1)
+    column: int = Field(ge=1)
+    call_type: Literal["direct", "attribute"] = Field(
+        description="direct = name(...); attribute = something.name(...), e.g. a method call"
+    )
+    caller_function: str | None = Field(
+        description="Qualified name of the function the call is in; None at module or class level"
+    )
+
+
+class FindCallersResult(BaseModel):
+    """Result of find_callers()."""
+
+    function_name: str
+    callers: list[Caller] = Field(description="Sorted by file, line, column")
+    files_scanned: int
+    errors: list[ScanFileError] = Field(description="Files that could not be parsed; others still scanned")
+    truncated: bool = Field(description="True if the scan stopped at the file limit")

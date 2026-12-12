@@ -57,11 +57,11 @@ def get_changed_functions(
         raise AnalysisError(f"Line {wanted[-1]} is past the end of '{file}' ({total} lines)")
 
     tree = _parse(text, file)
-    functions = _collect_functions(tree)
+    functions = collect_functions(tree)
 
     outside: list[int] = []
     for line in wanted:
-        inner = _innermost(functions, line)
+        inner = innermost(functions, line)
         if inner is None:
             outside.append(line)
         else:
@@ -115,7 +115,7 @@ def _parse(text: str, file: str) -> ast.Module:
         raise AnalysisError(f"File is too deeply nested to analyze: '{file}'") from None
 
 
-def _collect_functions(tree: ast.Module) -> list[_Function]:
+def collect_functions(tree: ast.Module) -> list[_Function]:
     """Every def / async def, with its qualified name. Iterative, so deep code cannot overflow."""
     functions: list[_Function] = []
     stack: list[tuple[ast.AST, str, bool]] = [(tree, "", False)]  # (node, name prefix, parent is class)
@@ -136,7 +136,7 @@ def _collect_functions(tree: ast.Module) -> list[_Function]:
     return functions
 
 
-def _innermost(functions: list[_Function], line: int) -> _Function | None:
+def innermost(functions: list[_Function], line: int) -> _Function | None:
     """The smallest function whose range contains `line` (ranges are nested or separate)."""
     around = [f for f in functions if f.start_line <= line <= f.end_line]
     return min(around, key=lambda f: f.end_line - f.start_line, default=None)

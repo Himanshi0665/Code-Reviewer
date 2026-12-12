@@ -2,8 +2,8 @@
 
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
-- **Done:** Sub-phases 1.1–1.4 (latest: `get_changed_functions`)
-- **Next:** Sub-phase 1.5 (`find_callers`)
+- **Done:** Sub-phases 1.1–1.5 (latest: `find_callers`)
+- **Next:** Sub-phase 1.6 (`find_tests_for`), the last of Phase 1
 
 ## Open questions
 - None.
@@ -30,6 +30,9 @@
   nothing useful to return; unlike the scanners' `errors` list). A nested line goes to the **innermost**
   function only. Decorator lines are part of the function (`start_line` = first decorator). `kind` is
   `function | method` and `is_async` is separate, because an async method is both.
+- **1.5, `find_callers` (approved):** plain names only (`Cart.total` is rejected). `MAX_FILES = 2000`
+  with `truncated=True` now (MCP-level limits still come in 2.3). `caller_function` reuses 1.4's
+  helpers, made public by a rename only: `collect_functions()`, `innermost()` (listed in the plan).
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -37,6 +40,35 @@
 - **Check-then-open race (path safety):** a path is checked and then opened. In theory, a link
   could be swapped between the check and the open. This needs someone who can already write
   inside our workspace. Mitigation: `read_code` opens the checked real path, not the original string.
+- **`find_callers` matches by name only** (no type information): `a.total()` matches every method
+  named `total`, whatever its class. Not reported: a function passed without calling it
+  (`map(fetch_price, urls)`) and a decorator used without `()`. The LLM can check matches with `read_code`.
+- **`find_callers` skips folders by name:** `env`, `build`, `dist` (and the rest of `SKIP_DIR_NAMES`)
+  are usually venvs or build output, but in rare repos a folder with one of these names holds real
+  source code, which is then not searched.
+
+## Sub-phase 1.5: `find_callers` (done)
+What works now:
+- `analysis_server/analyzers/callers.py`: `find_callers(workspace, repo_dir, function_name)` walks the
+  repo's `.py` files (stable sorted order), parses each with `ast.parse()` (never run, D15) and finds
+  `ast.Call` nodes: `name(...)` (`direct`) and `x.name(...)` (`attribute`: methods, `self.x()`, `module.x()`).
+- Schemas: `Caller` (file, line, column, call_type, caller_function = qualified name or `None` at
+  module/class level), `FindCallersResult` (function_name, callers sorted by file/line/column,
+  files_scanned, errors, truncated).
+- Skipped folders: any name starting with `.`, `SKIP_DIR_NAMES` (`__pycache__`, `venv`, `env`,
+  `node_modules`, `build`, `dist`, `site-packages`, `workspace`; case-insensitive), any folder holding
+  `pyvenv.cfg`.
+- **Links (found by experiment):** `os.walk(followlinks=False)` does not follow symlinked folders but
+  **does walk into Windows junctions** (it listed a file outside the repo). So symlinked and junction
+  folders are removed from the walk by hand, symlinked files are skipped, and every file's real path
+  must be inside the repo (second layer).
+- Files that cannot be used go to `errors` (syntax error with line, null bytes, non-UTF-8, over 1 MB,
+  too deeply nested); the other files are still scanned.
+- `tests/test_callers.py`: 50 tests. Checked by breaking the code: removing the junction check fails
+  1 (the junction-inside-repo test), the symlinked-file skip 1, the `pyvenv.cfg` check 1, the dot-folder
+  skip 3, attribute calls 1. The inside-repo file check is a second layer behind the link checks: removing
+  it alone passes, removing it together with the junction check fails the junction-to-outside test.
+  243 tests total, 0 skipped.
 
 ## Sub-phase 1.4: `get_changed_functions` (done)
 What works now:
