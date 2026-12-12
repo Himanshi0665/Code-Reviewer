@@ -47,3 +47,23 @@ class SecurityScanResult(BaseModel):
 
     issues: list[SecurityIssue]
     errors: list[ScanFileError]
+
+
+class LintIssue(BaseModel):
+    """One issue reported by ruff."""
+
+    file: str = Field(description="Path relative to the repository (forward slashes)")
+    line: int = Field(ge=1)
+    column: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    code: str = Field(description="Ruff rule code, e.g. F401")
+    name: str = Field(description="Ruff rule name, e.g. unused-import")
+    message: str
+    url: str | None = Field(default=None, description="Rule documentation link")
+
+
+class LintResult(BaseModel):
+    """Result of run_lint()."""
+
+    issues: list[LintIssue]
+    errors: list[ScanFileError]

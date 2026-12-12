@@ -87,3 +87,21 @@ def resolve_file(repo: Path, file: str) -> Path:
     if not real.is_file():
         raise AnalysisError(f"Not a regular file: '{file}'")
     return real
+
+
+def resolve_py_files(repo: Path, files: list[str]) -> list[str]:
+    """Check a list of files for a scanner; return safe repo-relative paths, no duplicates.
+
+    Every file must be a .py file (D13) that passes resolve_file(). The returned paths
+    use forward slashes and are relative to the repository's real path.
+    """
+    if not files:
+        raise AnalysisError("files must contain at least one file")
+    targets: list[str] = []
+    for file in files:
+        if not file.lower().endswith(".py"):
+            raise AnalysisError(f"Only Python (.py) files can be scanned: '{file}'")
+        relative = resolve_file(repo, file).relative_to(repo).as_posix()
+        if relative not in targets:
+            targets.append(relative)
+    return targets

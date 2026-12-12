@@ -2,15 +2,11 @@
 
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
-- **Done:** Sub-phase 1.2 (`run_security_scan`)
-- **Next:** Sub-phase 1.3 (`run_lint`)
+- **Done:** Sub-phase 1.3 (`run_lint`)
+- **Next:** Sub-phase 1.4 (`get_changed_functions`)
 
 ## Open questions
-- **For Sub-phase 1.3:** ruff looks for config (`pyproject.toml`, `ruff.toml`) in parent
-  folders of the files it checks. If we add `[tool.ruff]` to our `pyproject.toml`, it could
-  change how ruff analyzes the sample project (and maybe checkouts in `WORKSPACE_DIR`).
-  Decide how `run_lint` controls which config ruff uses. For now, our own code is linted with
-  `uv run ruff check reviewer analysis_server tests --exclude tests/fixtures`.
+- None.
 
 ## Decisions made during the build
 - **1.1, analysis_server independence (D3):** `analysis_server` never imports from `reviewer`.
@@ -20,10 +16,45 @@
   only the server calls `get_workspace_dir()`. Logging: analyzers use `logging.getLogger(__name__)`;
   the server entry point (2.1) sets up plain stderr logging. Never log file contents.
 
+- **1.3, ruff config (closes the open 1.3 question):** `run_lint` passes `--isolated`, so ruff ignores
+  **every** config file: the reviewed repo's, any parent folder's (including our own `pyproject.toml`)
+  and the user-level one. Our own day-to-day lint (`uv run ruff check reviewer analysis_server tests
+  --exclude tests/fixtures`) is unaffected, and we may add `[tool.ruff]` to our `pyproject.toml` later
+  without changing reviews.
+- **1.3, lint rules: `--select F,E4,E7,E9,B`** (fixed list). Reasons: F (Pyflakes) and E4/E7/E9 catch
+  real errors (unused imports, undefined names, bare `except`, syntax); B (bugbear) catches likely bugs
+  (e.g. mutable default arguments). No style rules (ruff 0.17.7's 407 defaults include import order
+  and other noise). No S rules: bandit covers security, so no duplicate findings. A fixed list does not
+  change when ruff's defaults change.
+
 ## Known limitations
 - **Check-then-open race (path safety):** a path is checked and then opened. In theory, a link
   could be swapped between the check and the open. This needs someone who can already write
   inside our workspace. Mitigation: `read_code` opens the checked real path, not the original string.
+
+## Sub-phase 1.3: `run_lint` (done)
+What works now:
+- `analysis_server/analyzers/lint.py`: `run_lint(workspace, repo_dir, files)` runs
+  `python -m ruff check --isolated --no-cache --no-fix --ignore-noqa --output-format json
+  --select F,E4,E7,E9,B -- <files>` in the repo folder, timeout 60s (`RUFF_TIMEOUT_SECONDS`).
+- Schemas: `LintIssue` (file, line, column, end_line, code, name, message, url), `LintResult`
+  (issues, errors; reuses `ScanFileError`).
+- Syntax errors (ruff code `invalid-syntax`) go to `result.errors`, one entry per file; other files
+  are still linted. Exit codes 0/1 are normal; anything else, invalid JSON or a timeout raises.
+- Shared helper moved to `path_safety.resolve_py_files()` (non-empty, `.py` only, safe paths, no
+  duplicates); now used by both `run_security_scan` and `run_lint`.
+- **Safety against the reviewed repo** (each found by experiment, then tested):
+  - Repo, parent and user-level configs can hide findings even with `--select`: `per-file-ignores`
+    switches rules off; `force-exclude` + `extend-exclude` skips the file. `--isolated` blocks all.
+  - A repo config with `fix = true` rewrote the reviewed file; `--no-fix` (+ `--isolated`) stops it.
+  - ruff wrote `.ruff_cache/` into the repo; `--no-cache` stops it. A test compares every file's
+    bytes before and after.
+  - `--ignore-noqa` disables all 8 suppression comment forms we tested.
+  - `-v.py` and `@a.py` (argfile) are linted as files.
+- **Tests were checked by removing each flag:** without `--isolated` 9 tests fail, without
+  `--no-cache` 1, without `--ignore-noqa` 8. `--no-fix` is defense in depth behind `--isolated`
+  (no behavior test can isolate it); `test_command_has_all_safety_flags` checks it is present.
+- `tests/test_lint.py`: 35 tests. 151 tests total, 0 skipped.
 
 ## Sub-phase 1.2: `run_security_scan` (done)
 What works now:

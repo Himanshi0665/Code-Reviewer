@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from analysis_server.errors import AnalysisError
-from analysis_server.path_safety import resolve_file, resolve_repo_dir
+from analysis_server.path_safety import resolve_py_files, resolve_repo_dir
 from analysis_server.schemas import ScanFileError, SecurityIssue, SecurityScanResult
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ def run_security_scan(workspace: Path, repo_dir: str, files: list[str]) -> Secur
     Raises AnalysisError for bad input, a bandit failure or a timeout.
     """
     repo = resolve_repo_dir(workspace, repo_dir)
-    targets = _check_files(repo, files)
+    targets = resolve_py_files(repo, files)
 
     command = [
         sys.executable, "-m", "bandit",
@@ -75,20 +75,6 @@ def run_security_scan(workspace: Path, repo_dir: str, files: list[str]) -> Secur
         len(targets), len(result.issues), len(result.errors),
     )  # fmt: skip
     return result
-
-
-def _check_files(repo: Path, files: list[str]) -> list[str]:
-    """Check every file is a safe .py file in the repo; return repo-relative paths, no duplicates."""
-    if not files:
-        raise AnalysisError("files must contain at least one file")
-    targets: list[str] = []
-    for file in files:
-        if not file.lower().endswith(".py"):
-            raise AnalysisError(f"Only Python (.py) files can be scanned: '{file}'")
-        relative = resolve_file(repo, file).relative_to(repo).as_posix()
-        if relative not in targets:
-            targets.append(relative)
-    return targets
 
 
 def _to_issue(item: dict[str, Any]) -> SecurityIssue:
