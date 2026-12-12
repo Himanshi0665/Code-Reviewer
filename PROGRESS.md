@@ -2,17 +2,46 @@
 
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
-- **Next:** Sub-phase 1.1 (Schemas, path safety and `read_code`)
+- **Done:** Sub-phase 1.1 (Schemas, path safety and `read_code`)
+- **Next:** Sub-phase 1.2 (`run_security_scan`)
 
 ## Open questions
-- **For Sub-phase 1.1:** should `analysis_server` import from `reviewer` (`reviewer/config.py`
-  for `WORKSPACE_DIR`, `reviewer/logging_setup.py` for logging), or have its own small
-  versions to stay independent of the reviewer (D3)? Not decided yet.
 - **For Sub-phase 1.3:** ruff looks for config (`pyproject.toml`, `ruff.toml`) in parent
   folders of the files it checks. If we add `[tool.ruff]` to our `pyproject.toml`, it could
   change how ruff analyzes the sample project (and maybe checkouts in `WORKSPACE_DIR`).
   Decide how `run_lint` controls which config ruff uses. For now, our own code is linted with
   `uv run ruff check reviewer analysis_server tests --exclude tests/fixtures`.
+
+## Decisions made during the build
+- **1.1, analysis_server independence (D3):** `analysis_server` never imports from `reviewer`.
+  It reads `WORKSPACE_DIR` from the **environment only** (`os.environ`, default `./workspace`)
+  and **never reads `.env`** (that file holds tokens the server does not need). MCP clients must
+  pass `WORKSPACE_DIR`, ideally as an absolute path. Analyzers take `workspace` as an argument;
+  only the server calls `get_workspace_dir()`. Logging: analyzers use `logging.getLogger(__name__)`;
+  the server entry point (2.1) sets up plain stderr logging. Never log file contents.
+
+## Known limitations
+- **Check-then-open race (path safety):** a path is checked and then opened. In theory, a link
+  could be swapped between the check and the open. This needs someone who can already write
+  inside our workspace. Mitigation: `read_code` opens the checked real path, not the original string.
+
+## Sub-phase 1.1: Schemas, path safety and `read_code` (done)
+What works now:
+- `analysis_server/errors.py`: `AnalysisError` (base), `PathSafetyError`. Messages repeat only the
+  path the caller gave, never a resolved real path or file contents.
+- `analysis_server/path_safety.py`: `get_workspace_dir()`, `resolve_repo_dir()`, `resolve_file()`.
+  Real paths are resolved first (symlinks and Windows junctions), then checked with `is_relative_to`.
+  Rejects: absolute, drive (`C:foo`), network (`\\server\share`), `..` escapes, links pointing outside,
+  `repo_dir` equal to the workspace, a file escaping its repo into another repo, anything under `.git/`
+  (case-insensitive).
+- `analysis_server/schemas.py`: `ReadCodeResult` (file, start_line, end_line, total_lines, content, truncated).
+- `analysis_server/analyzers/code_reader.py`: `read_code()`; 1-based inclusive lines; `MAX_LINES = 200`
+  (longer ranges are cut, `truncated=True`); `MAX_FILE_BYTES = 1 MB`; errors for missing, non-UTF-8,
+  bad line numbers.
+- Tests: `tests/conftest.py` (link helpers that skip with a clear reason when links cannot be created),
+  `tests/test_path_safety.py`, `tests/test_code_reader.py`. **99 passed, 0 skipped**: all 8 symlink
+  tests run on this machine (Windows Developer Mode on). Machines that cannot create symlinks skip
+  them with a clear reason.
 
 ## Sub-phase 0.4: Test setup and sample project (done)
 What works now:
