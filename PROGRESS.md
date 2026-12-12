@@ -2,8 +2,8 @@
 
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
-- **Done:** Sub-phase 1.1 (Schemas, path safety and `read_code`)
-- **Next:** Sub-phase 1.2 (`run_security_scan`)
+- **Done:** Sub-phase 1.2 (`run_security_scan`)
+- **Next:** Sub-phase 1.3 (`run_lint`)
 
 ## Open questions
 - **For Sub-phase 1.3:** ruff looks for config (`pyproject.toml`, `ruff.toml`) in parent
@@ -24,6 +24,24 @@
 - **Check-then-open race (path safety):** a path is checked and then opened. In theory, a link
   could be swapped between the check and the open. This needs someone who can already write
   inside our workspace. Mitigation: `read_code` opens the checked real path, not the original string.
+
+## Sub-phase 1.2: `run_security_scan` (done)
+What works now:
+- `analysis_server/analyzers/security.py`: `run_security_scan(workspace, repo_dir, files)` runs
+  `python -m bandit -f json -q --ignore-nosec -- <files>` in the repo folder, timeout 60s
+  (`BANDIT_TIMEOUT_SECONDS`). Every file goes through `resolve_file()` first; only `.py` files.
+- Schemas: `SecurityIssue` (file, line, test_id, test_name, severity, confidence, cwe_id, message, code),
+  `ScanFileError`, `SecurityScanResult` (issues, errors).
+- Syntax-error files go to `result.errors`; the other files are still scanned.
+  Exit codes 0/1 are normal; anything else, invalid JSON or a timeout raises `AnalysisError`.
+- No severity/confidence filter: the planted B608 and B113 both have **low** confidence.
+- Filtering to changed lines is NOT done here; that is the reviewer's `static_scan` (4.4).
+- **Safety against the reviewed repo** (verified by experiment, then tested):
+  - `# nosec` hides findings by default, so we pass `--ignore-nosec`.
+  - bandit loads a repo's `.bandit` config only with `-r`; we list files and never use `-r`/`-c`.
+  - A file named `-v.py` was read as an option (argument injection); `--` before the files fixes it.
+- `tests/test_security.py`: 17 tests (real bandit on the sample project; syntax errors; mocked exit
+  code, invalid JSON and timeout; the 3 safety cases; input checks). 116 tests total, 0 skipped.
 
 ## Sub-phase 1.1: Schemas, path safety and `read_code` (done)
 What works now:
