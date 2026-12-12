@@ -113,3 +113,28 @@ class FindCallersResult(BaseModel):
     files_scanned: int
     errors: list[ScanFileError] = Field(description="Files that could not be parsed; others still scanned")
     truncated: bool = Field(description="True if the scan stopped at the file limit")
+
+
+class TestReference(BaseModel):
+    """One place in a test file that refers to the function (matched by name only)."""
+
+    file: str = Field(description="Path relative to the repository (forward slashes)")
+    line: int = Field(ge=1)
+    column: int = Field(ge=1)
+    kind: Literal["call", "reference", "import"] = Field(
+        description="call = name(...) or x.name(...); reference = used without a call; import = from x import name"
+    )
+    test_function: str | None = Field(
+        description="Qualified name of the function the reference is in, e.g. TestCart.test_total; None at module level"
+    )
+
+
+class FindTestsResult(BaseModel):
+    """Result of find_tests_for()."""
+
+    function_name: str
+    has_tests: bool = Field(description="True if a test file calls or references it (an import alone does not count)")
+    references: list[TestReference] = Field(description="Sorted by file, line, column")
+    test_files_scanned: int
+    errors: list[ScanFileError] = Field(description="Test files that could not be parsed; others still scanned")
+    truncated: bool = Field(description="True if the scan stopped at the file limit")

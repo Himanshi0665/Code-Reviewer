@@ -2,8 +2,8 @@
 
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
-- **Done:** Sub-phases 1.1–1.5 (latest: `find_callers`)
-- **Next:** Sub-phase 1.6 (`find_tests_for`), the last of Phase 1
+- **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
+- **Next:** Phase 2, Sub-phase 2.1 (minimal MCP server)
 
 ## Open questions
 - None.
@@ -33,6 +33,12 @@
 - **1.5, `find_callers` (approved):** plain names only (`Cart.total` is rejected). `MAX_FILES = 2000`
   with `truncated=True` now (MCP-level limits still come in 2.3). `caller_function` reuses 1.4's
   helpers, made public by a rename only: `collect_functions()`, `innermost()` (listed in the plan).
+- **1.6, `find_tests_for` (approved):** an import alone means `has_tests=False` (only a call or a
+  reference counts). String references such as `mock.patch("pricing.apply_discount")` are skipped (and
+  `mock.patch` replaces the function, so it is not really testing it). **Test files = the spec's patterns
+  (`tests/`, `test_*.py`, `*_test.py`) plus a folder named `test/` (singular), a small addition.**
+  The 1.5 walk and parse helpers were **moved** (no logic change) to `analyzers/repo_files.py`
+  (`python_files()`, `parse_file()`), used by both `find_callers` and `find_tests_for`.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -46,6 +52,29 @@
 - **`find_callers` skips folders by name:** `env`, `build`, `dist` (and the rest of `SKIP_DIR_NAMES`)
   are usually venvs or build output, but in rare repos a folder with one of these names holds real
   source code, which is then not searched.
+- **`find_tests_for` matches by name only:** the name inside a string (e.g. `mock.patch("...")`) is
+  not found; two functions with the same name in different modules cannot be told apart; it shows
+  that a test refers to the function, not that the test is good.
+
+## Sub-phase 1.6: `find_tests_for` (done)
+What works now:
+- `analysis_server/analyzers/tests_finder.py`: `find_tests_for(workspace, repo_dir, function_name)`
+  scans the repo's test files with `ast` (never run, D15). Test file (case-insensitive): `test_*.py`,
+  `*_test.py`, or any `.py` inside a `tests/` or `test/` folder (`conftest.py` and helpers included).
+- Reference kinds: `call` (`name(...)`, `x.name(...)`), `reference` (used without a call, e.g.
+  `fn = name`; assignments to the name do not count), `import` (`from x import name`).
+  `has_tests` = at least one call or reference. Aliased imports are followed
+  (`from app import target as t` then `t()` counts), so a tested function is not reported untested.
+- Schemas: `TestReference` (file, line, column, kind, test_function such as `TestCart.test_total`),
+  `FindTestsResult` (function_name, has_tests, references, test_files_scanned, errors, truncated).
+- Reuses `repo_files.python_files()` (skipped folders, symlink/junction protection) and
+  `parse_file()` (broken test files go to `errors`; broken non-test files are not reported).
+  `MAX_FILES = 2000` counts test files only.
+- Sample project: `apply_discount` -> `has_tests=True` (import at `tests/test_pricing.py:1`, calls at
+  `:5` and `:9`); `find_user`, `fetch_price`, `final_price` -> `False`.
+- `tests/test_tests_finder.py`: 61 tests. Checked by breaking the code: import counted as a test fails 1,
+  dropping `test/` 4, ignoring aliases 1, counting assignments 1, counting calls twice 9, treating every
+  file as a test file 12. 304 tests total, 0 skipped.
 
 ## Sub-phase 1.5: `find_callers` (done)
 What works now:
@@ -279,6 +308,15 @@ Project skeleton (uv, Python 3.12, hatchling), configuration with use-time `requ
 with credential redaction, pytest config, sample project with planted issues, pinned versions, clean
 pip-audit. 37 tests passing.
 
+## Phase 1 summary
+Six analyzers as plain Python functions, no MCP yet: `read_code`, `run_security_scan` (bandit),
+`run_lint` (ruff), `get_changed_functions`, `find_callers`, `find_tests_for` (`ast`). All paths go
+through one path-safety module (real paths, symlinks and junctions). The reviewed repo cannot weaken
+the scanners (`--ignore-nosec`; ruff `--isolated`, `--ignore-noqa`, `--no-fix`, `--no-cache`; `--`
+before file names) and its code is never run. Tests were checked by breaking the code on purpose.
+304 tests passing, 0 skipped.
+
 ## Next steps
-- Phase 1, Sub-phase 1.1: schemas, path safety (symlinks resolved, D16) and `read_code`.
-  First decide the open 1.1 question above (analysis_server and `reviewer` config/logging).
+- Phase 2, Sub-phase 2.1: minimal MCP server exposing `read_code`. Re-check the MCP SDK docs first;
+  check how `MCPServer(log_level=...)`'s `basicConfig` interacts with stderr logging; clients must pass
+  `WORKSPACE_DIR` (absolute).
