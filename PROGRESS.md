@@ -4,8 +4,8 @@
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
-- **Done:** Sub-phase 3.1 (tokens in `.env`, GitHub server choice: local binary v2.4.1)
-- **Next:** Sub-phase 3.2 (connect the official GitHub server, read-only)
+- **Done:** Sub-phases 3.1–3.2 (tokens; GitHub's server v2.4.1 connected read-only with one tool)
+- **Next:** Sub-phase 3.3 (demo repo)
 
 ## Open questions
 - **3.3 / 4.2: can our fine-grained read token read CI results?** GitHub's PAT docs list *"Using fine-grained
@@ -15,6 +15,11 @@
   run. **Fallback:** the Actions workflow-runs API (`GET /repos/{owner}/{repo}/actions/runs`, filtered by the
   PR's head SHA), which the docs map to **Actions: read** for fine-grained tokens. On a public repo that is
   public data; otherwise the read token needs Actions read added. Decide in 3.3 or 4.2.
+  **Early signal from 3.2 (partial, not conclusive):** `get_check_runs` on psf/requests PR #6963 with our
+  token returned **no error** (`{"check_runs":[],"total_count":0}`), so the call is allowed and gets no 403.
+  But the public API without a token also shows 0 check runs, 0 statuses and 0 Actions runs for that
+  commit, so this PR cannot show whether data actually comes back. The real test is still 3.3, on a
+  demo-repo PR with a CI run.
 
 ## Decisions made during the build
 - **1.1, analysis_server independence (D3):** `analysis_server` never imports from `reviewer`.
@@ -142,6 +147,21 @@
   - **B, Docker image:** adds Docker to the project, a gray area under the "no Docker" scope rule.
   - **C, remote `api.githubcopilot.com/mcp/`:** cannot be pinned (*"we regularly update the remote server"*),
     needs "applicable policies", and would need a second (HTTP) client path in 3.5.
+- **3.2, token stored in `~/.claude.json` (option (a), approved):** Claude Code's local-scope entry for
+  `github` holds `GITHUB_PERSONAL_ACCESS_TOKEN` in plain text in the user profile (never committed; no
+  `.mcp.json`). **Acceptable because the read token is public-only and read-only.** If it leaked, it could read
+  only what is already public. It cannot write or reach private repos, and it expires on 2027-03-22. It was
+  registered by reading `.env` through command substitution, so it never appeared in chat, commands or
+  output. Do not run `claude mcp get github` (it prints env values). Rejected: (b) `${VAR}` expansion, which
+  needs a Windows user env var (also plain text, and visible to every process); (c) a wrapper script (extra
+  moving parts).
+- **3.2, one tool only: `--read-only --tools pull_request_read`.** fetch_pr (4.2) needs `get`, `get_files`,
+  `get_diff`, `get_status` and `get_check_runs`, all methods of this one tool. File contents come from the
+  clone (4.3). **Checked:** Claude Code's init lists exactly one GitHub tool, `mcp__github__pull_request_read`,
+  so `--tools` alone does **not** turn on the default toolsets (in v2.4.1 these are context, copilot, issues,
+  pull_requests, repos, users). Lockdown mode is off: it would hide public PR content from non-push
+  users, possibly the PR under review, and D14 already treats PR content as untrusted.
+  `--enable-command-logging` stays off (default).
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -170,6 +190,30 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 3.2: Connect the official server (done)
+What works now:
+- **Binary:** `github-mcp-server_Windows_x86_64.zip` v2.4.1 downloaded with `curl` into a new, empty folder.
+  The first two attempts failed on a flaky connection: a timeout at 7.5 of 10 MB, then "connection reset".
+  The cut-off file failed the sha256 check, as it should. A fresh download with retries worked. The sha256
+  `afd67ae0...c87c99` **matches** the 3.1 record, `checksums.txt` (`sha256sum -c`: OK), and `checksums.txt`'s own
+  digest from the release API. Unzipped to `C:\Users\Ruby\.local\github-mcp-server\2.4.1\` (outside the repo).
+  `--version` -> `2.4.1`, commit `f93e28a5369e...`. `stdio --help` confirmed `--read-only`, `--tools`,
+  `--toolsets`, `--exclude-tools` and `--lockdown-mode`.
+- **Registered** (local scope): `claude mcp add github -s local -e GITHUB_PERSONAL_ACCESS_TOKEN=<from .env>
+  -- C:\Users\Ruby\.local\github-mcp-server\2.4.1\github-mcp-server.exe stdio --read-only --tools
+  pull_request_read`. `claude mcp list` -> `github: ... - ✔ Connected` (and `code-analysis` still Connected). A
+  script checked that the stored token equals `.env`'s `GITHUB_READ_TOKEN`, printing only `True`.
+- **Done-when demo (real):** `claude -p` with `--allowedTools "mcp__github__pull_request_read"` on
+  **psf/requests PR #6963** (a CVE-2024-47081 fix, 2 files, +20 −8): 5 turns, 0 denials, ~36 s.
+  `get_files` -> `src/requests/utils.py` (+1 −8), `tests/test_utils.py` (+19 −0) with patches (2,036 chars);
+  `get_diff` -> the full diff (2,150 chars); `get_check_runs` -> no error, empty (see Open questions).
+- **The model's guess was wrong, and the data was right:** Claude said `&apos;` in the diff was "probably an
+  HTML-escaped `'` added by the tool". GitHub's raw diff (REST, no MCP) contains the same literal `&apos;`, so
+  the server returned the source unchanged. This is a small real example of why 5.4's code checks exist.
+- `docs/github_server.md` (new): version and sha256, token type, download and verify, registration reading
+  `.env` (no token values), flag reasons, the tool's methods, example questions, the real run.
+- No project code changed. Throwaway scripts (`find_pr.py`, demo transcript) are in the scratchpad only.
 
 ## Sub-phase 3.1: Tokens and server options (done)
 What works now:
@@ -646,6 +690,6 @@ MCP layer (in-memory and real stdio). Verified in MCP Inspector, then registered
 scope), where Claude answered questions about the sample project using the tools. 401 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 3.2: download `github-mcp-server_Windows_x86_64.zip` v2.4.1 and verify its sha256; run it in
-  read-only mode with only the needed toolsets/tools; register it in Claude Code (local scope, token in the
-  server's env); check that Claude Code can read a public PR's files and diff.
+- Sub-phase 3.3: in a separate folder, a small Python app with a few tests and a GitHub Actions workflow
+  running pytest; you push it to `Himanshi0665/demo-repo`; CI passes on main. Then use its first CI run
+  to settle the Checks API question (`get_check_runs` / `get_status` with our token vs the Actions runs API).
