@@ -17,10 +17,11 @@
 - **5.4: de-duplicate LLM findings against static findings.** On PR #1 the model reported B608's line
   (`shop/catalog.py:55`, security) again, even though the prompt says to skip the listed static findings. 5.4's
   planned duplicate check (same file and line, against static findings) removes it.
-- **5.6: `repo_dir` in the first message is now unused (found in 5.3, not changed: it was not in the plan).** The
-  model no longer passes `repo_dir` (the node fills it in), so the key only costs a few tokens and could make the
-  model add it to tool arguments (harmless: extra keys are dropped). Proposal: remove it from
-  `investigate_user_message` when wiring 5.6, with your OK.
+- **5.6 MUST remove `repo_dir` from the first message (approved by you after 5.3).** The model no longer passes
+  `repo_dir` (the node fills it in), so the key only costs a few tokens and could make the model add it to tool
+  arguments (harmless: extra keys are dropped). In 5.6: drop it from `investigate_user_message` and update the
+  exact first-message tests in `tests/test_prompts.py`. (This changes the cache key, so earlier cached replies
+  are no longer used.)
 - **5.6: the last round's "only report_findings" is not yet tested live on Gemini.** On that round the earlier
   tool calls stay in the conversation while only `report_findings` is offered. No demo PR reached the last round
   on Groq either (tested with the fake LLM only). Check on Gemini in 5.6; if it refuses, keep all tools on the
@@ -577,6 +578,8 @@
     server does (`str.splitlines`), so the numbers match `read_code`'s.
   - **Token counter (your answer C):** `LLM.tokens` adds `usage.prompt_tokens + completion_tokens` of each real
     reply; cache hits add 0; a reply without `usage` adds 0.
+  - **Approved after the build:** the `BadArguments` exception (ruff's TRY004 rejected `ValueError` for wrong
+    argument types) and `number_lines()` in `prompts.py`; both were not in the plan.
   - **Demo:** `python -m reviewer.nodes.investigate owner/repo N` runs steps 1-3 of the graph, then investigate,
     and prints the candidate findings, LLM calls, cache hits and tokens. It checks `ALLOWED_REPOS` first.
 
