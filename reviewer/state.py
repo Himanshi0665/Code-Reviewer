@@ -67,6 +67,9 @@ class Finding(_Model):
     message: str = Field(min_length=1)
     evidence: str = Field(min_length=1, description="The code snippet the finding is about")
     source: Source
+    # Added in 4.4 (approved, an addition to Section 4.4's format): the scanner's rule, e.g. B608 or E722.
+    # None for LLM findings. Helps 5.4's de-duplication and the 7.5 analysis.
+    rule_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,50}$")
 
     @field_validator("file")
     @classmethod

@@ -74,7 +74,21 @@ def test_finding_accepts_every_category(category):
 
 def test_finding_rejects_unknown_field():
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        Finding(**FINDING, rule_id="B608")
+        Finding(**FINDING, confidence="high")
+
+
+def test_finding_rule_id_is_optional():
+    assert Finding(**FINDING).rule_id is None  # LLM findings have none
+    assert Finding(**FINDING, rule_id="B608").rule_id == "B608"
+    assert Finding(**FINDING, rule_id="E722") != Finding(**FINDING, rule_id="F401")
+
+
+@pytest.mark.parametrize("bad", ["", "B 608", "B608\n", "x" * 51, "<script>"])
+def test_finding_rejects_bad_rule_id(bad):
+    with pytest.raises(ValidationError) as info:
+        Finding(**FINDING, rule_id=bad)
+
+    assert info.value.errors()[0]["loc"] == ("rule_id",)
 
 
 def test_finding_requires_every_field():

@@ -5,8 +5,9 @@
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
 - **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
-- **Done:** Sub-phases 4.1–4.3 (ReviewState and Finding; fetch_pr node and diff parser; checkout node)
-- **Next:** Sub-phase 4.4 (node: static_scan)
+- **Done:** Sub-phases 4.1–4.4 (ReviewState and Finding; fetch_pr node and diff parser; checkout node;
+  static_scan node)
+- **Next:** Sub-phase 4.5 (graph and CLI)
 
 ## Open questions
 - **4.5: start the analysis server only after checkout.** ANSWERED in 4.3 for the folder itself: `checkout()`
@@ -17,10 +18,13 @@
 - **4.5: how the GitHub client reaches the `fetch_pr` node.** In 4.2 it is a parameter
   (`fetch_pr(state, github)`). 4.5 decides the LangGraph wiring (closure, or LangGraph's runtime context; check
   the docs then).
-- **4.4: should `Finding` get an optional `rule_id` (e.g. `B608`, `E722`)?** Left out in 4.1 (approved), because
-  Section 4.4's format has no such field. Decide in 4.4, where bandit and ruff issues become Findings. It
-  would help 5.4's de-duplication and the 7.5 analysis, and `evals/labels.yaml` already writes
-  `expected_source: bandit B608`. Adding it means changing `Finding` (and its test that rejects `rule_id`).
+- **7.3: do correct low-severity lint findings that are not in `labels.yaml` count as false positives?** (from
+  4.4) static_scan reports every ruff issue on a changed line (e.g. an unused import added by a PR). It can be
+  correct and still not be a planted bug. 7.3 must decide whether such findings count against precision, or are
+  treated like `also_acceptable` entries (neither a hit nor a false positive). Note: `rule_id` and
+  `source` make them easy to pick out.
+- **ANSWERED in 4.4: `Finding` gets an optional `rule_id`** (see Decisions 4.4). It was left out in 4.1 (approved),
+  because Section 4.4's format has no such field.
 - **6.1 MUST pass `reviewer.state.CHECKPOINT_TYPES` to the checkpointer's serializer:**
   `InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES))` (or the same `serde` on any
   other checkpointer). The list was added in 4.1 (approved). Background below.
@@ -41,9 +45,9 @@
   conclusion, times and a job link, but no failing test name or log (seen on PR #3). Reading logs would need
   the `actions` toolset (another tool, and log text is untrusted, D14). Decide in 4.2/5.x whether
   "CI failed" alone is enough. Do not add tools without asking.
-- **4.4: bandit B101 (`assert` used) in test files.** On demo-repo `main`, the 4 test files give 18 low-severity
-  B101 findings. They are normal for pytest, not bugs. Any PR that changes tests would produce them as static
-  findings. Decide in 4.4 (for example, drop B101 in test files, or leave it for validation).
+- **ANSWERED in 4.4: bandit B101 (`assert` used) is dropped in test files only** (see Decisions 4.4). On
+  demo-repo `main`, the 4 test files give 18 low-severity B101 findings. They are normal for pytest, not bugs.
+  Without the filter, PR #1 alone would give a B101 at `tests/test_catalog.py:25`.
 - **ANSWERED in 3.3 (REST), CONFIRMED in 3.4 (MCP): can our fine-grained read token read CI results? Yes,
   for check runs.** 3.4: `claude -p` with `--allowedTools "mcp__github__pull_request_read"`, method
   `get_check_runs` on demo-repo PR #3 -> no error, `total_count: 1`, `pytest` / `completed` / **`failure`**
@@ -331,6 +335,36 @@
   - `protocol.file.allow=user` (git's default, set explicitly).
 - **4.3, folder name uses the full 40-character SHA (approved):** `WORKSPACE_DIR/<repo>-<sha>` (Section 4.3's
   step 2). See Known limitations for Windows path length.
+- **4.4, Section 4.4 format change (approved): `Finding` has an optional `rule_id`** (`str | None`, default
+  `None`, 1–50 letters, digits, `_` or `-`). It is the scanner's rule, e.g. `B608` or `E722`, and `None` for LLM
+  findings. The format is now: file, line, category, severity, message, evidence, source, **rule_id
+  (optional)**. Why: 5.4's de-duplication and the 7.5 analysis can use it, and `labels.yaml` already writes
+  `expected_source: bandit B608`. The 4.1 test that rejected `rule_id` now uses another unknown field
+  (`confidence`). There are new tests for a valid, missing and bad `rule_id`. Old checkpoints are not affected
+  (none are stored before 6.1).
+- **4.4, static_scan rules (approved):**
+
+  | | bandit | ruff |
+  |---|---|---|
+  | category | `security` | `error_handling` for E722 (bare `except`), otherwise `bug` |
+  | severity | bandit's own (`undefined` -> `low`) | `low` |
+  | message | `"B608 hardcoded_sql_expressions: <bandit message>"` | `"E722 bare-except: <ruff message>"` |
+
+  - Kept only if the issue's reported `line` is in `changed_lines[file]`.
+  - **B101 is dropped in test files only.** Test files use the same rule as `find_tests_for` (1.6): `test_*.py`,
+    `*_test.py`, or inside `tests/` / `test/`. It is repeated in `static_scan.py`, not imported, and a test
+    checks that both agree on 15 paths. An `assert` in app code is still reported (`python -O` removes it).
+  - Evidence is the reported line, read with `read_code` (path safety, one call per finding), with its
+    indentation stripped. If that line is blank, the 3 lines around it are used.
+  - Files are sent at most 50 per call (the server's limit, 2.3). If a batch comes back `truncated` (bandit 40,
+    ruff 100 per call), it is scanned again one file per call. If one file is still cut, its issues are kept
+    (bandit: the most severe first) and a warning is logged.
+  - A file the scanner could not analyze is logged as a warning with only the tool and file name (the reason
+    can quote code), and it gives no Finding. Tool errors propagate as `MCPToolError` (clear messages in 4.6).
+    An unexpected response gives `StaticScanError("Unexpected <tool> response")`.
+  - Findings are sorted by file, line, source and rule. Duplicates are not removed here (5.4).
+  - Responses are checked with the server's published result models (`analysis_server.schemas`). The
+    reviewer imports only those schemas from the server, and D3 forbids only the other direction.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -340,6 +374,14 @@
   argument on its own line) has no new-side line, so static_scan and validate cannot attach a finding to it,
   and an inline comment cannot be placed on it. **Note for 7.1: do not plant bugs that are pure deletions**,
   because they cannot be matched to a new-side line. (Replacing a line is fine: it shows as `-` and `+`.)
+- **A syntax-error file gives a warning, not a Finding (4.4, approved).** bandit and ruff put such a file in
+  their `errors` list. static_scan logs "could not analyze <file>" and goes on with the other files. The PR's
+  CI failure (fetch_pr's `ci_status`) still shows the problem.
+- **static_scan matches only an issue's reported line (4.4).** An issue that spans several lines (ruff gives
+  `end_line`; bandit's B608 on a multi-line query) is kept only if its *first* reported line was changed.
+  A change on a later line of the same statement is missed by the static scan (the LLM can still find it).
+- **All ruff findings are `low` severity (4.4).** ruff has no severity, so e.g. F821 (undefined name, a sure crash)
+  is `low` too.
 - **Windows path length with the full SHA (4.3, approved):** the folder name adds `<repo>-` plus 41 characters
   (`.partial-<16 hex>` adds 25 more while fetching). Windows' classic limit is 260 characters for a full path.
   A very deeply nested repo in a deep `WORKSPACE_DIR` can hit it, and git then fails the checkout ("Filename
@@ -374,6 +416,50 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 4.4: Node static_scan (done)
+What works now:
+- **`reviewer/nodes/static_scan.py`:** `async static_scan(state, analysis) -> {"static_findings": [...]}`, plus
+  `is_test_file()` and `StaticScanError` (rules under Decisions 4.4). No changed files means no calls.
+- **`reviewer/state.py`:** `Finding.rule_id` (optional). `tests/test_state.py`: the unknown-field test changed,
+  and 2 new tests (6 cases).
+- **`tests/fixtures/demo_pr1/`** (new): PR #1's two changed files (`shop/catalog.py`, `tests/test_catalog.py`),
+  copied byte for byte from the 4.3 checkout (`cmp`), never run. pytest does not collect `tests/fixtures`.
+- **`tests/test_static_scan.py`:** 33 tests.
+  - **Real bandit and ruff** through the in-memory analysis server:
+    - demo PR #1 with its recorded diff gives **exactly one** Finding, B608 at `shop/catalog.py:55`;
+    - without the B101 filter, it also gives B101 at `tests/test_catalog.py:25`;
+    - the changed-line filter;
+    - E722 becomes `error_handling`/`low`, F401 becomes `bug`, B101 is kept in app code and dropped in
+      `tests/`, evidence is the stripped line;
+    - a syntax-error file is a warning with no code in the log, and the other files are still scanned.
+  - **Fake client:**
+    - batches of 50/50/20 (each file once, in order);
+    - a cut batch is scanned again per file (no doubles, the missing issue is found);
+    - one file still cut gives a warning and its issues are kept;
+    - bandit severities (`undefined` -> `low`), blank-line evidence, sort order;
+    - an unexpected response gives `StaticScanError`, and a tool error passes on as `MCPToolError`.
+  - The test-file rule matches the server's on 15 paths.
+
+  Checked by breaking the code:
+  - no line filter fails 4 tests;
+  - B101 dropped everywhere fails 3;
+  - no re-scan fails 1;
+  - E722 as `bug` fails 1;
+  - no B101 filter fails 2.
+- **Live check (Done when), through both real servers:** fetch_pr, then checkout (no token), then static_scan,
+  on demo PRs #1–#3. No PR code was run (D15).
+  ```
+  PR #1: ['shop/catalog.py', 'tests/test_catalog.py'] -> 1 finding(s), 3.8s
+     shop/catalog.py:55 security/medium bandit B608 "B608 hardcoded_sql_expressions: Possible SQL injection
+     vector through string-based query construction."
+     evidence: f"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'"
+  PR #2: ['shop/orders.py', 'tests/test_orders.py'] -> 0 finding(s), 3.0s
+  PR #3: ['shop/pricing.py'] -> 0 finding(s), 3.2s
+  ```
+  PRs #2 and #3 have no static findings, as expected (their bugs are for the LLM). The output held 0
+  token-like strings.
+- 576 tests total, 0 skipped. Ruff clean. Bandit: no issues in `static_scan.py` and `state.py`.
 
 ## Sub-phase 4.3: Node checkout (done)
 What works now:
@@ -1105,8 +1191,9 @@ standard-library shop app with tests and pinned-SHA Actions CI, green on main. I
 `reviewer/mcp_clients.py` drives both servers over stdio from Python. 414 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 4.4: node `static_scan`: call `run_security_scan` and `run_lint` through MCP on `changed_files` in
-  `repo_dir`, keep only issues on `changed_lines`, and convert them to `Finding`s (source `bandit` / `ruff`).
-  Done when demo PR #1's security bug (B608 at `shop/catalog.py:55`) is found. Decide there: `rule_id` and
-  bandit B101 in test files (see Open questions). Mind the 50-files-per-call limit (2.3) and bandit's 40-issue
-  cut (`truncated`).
+- Sub-phase 4.5: `reviewer/graph.py` wiring fetch_pr -> checkout -> static_scan, and `reviewer/cli.py` with
+  `python -m reviewer review <owner/repo> <pr>` printing the findings. Done when the CLI prints the static
+  findings for demo PR #1. Decide there:
+  - how the two MCP clients and the workspace reach the nodes (open question 4.5; check LangGraph's docs);
+  - start the analysis server only once the workspace exists (open question 4.5);
+  - checkout is sync (git subprocess) inside an async graph.
