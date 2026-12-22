@@ -108,8 +108,7 @@ def investigate_user_message(state: ReviewState, changed_code: dict[str, str] | 
     (5.3). code_not_shown: "file:start-end name" parts left out to keep the message small; the model reads them
     with read_code if needed (only added when there are any).
     """
-    data = {
-        "repo_dir": state["repo_dir"],
+    data = {  # no repo_dir: the node fills it in for every tool call (removed in 5.6, approved)
         "title": state["pr_info"].title,
         "ci": state["pr_info"].ci_status,
         "changed_lines": {file: line_ranges(lines) for file, lines in sorted(state["changed_lines"].items())},

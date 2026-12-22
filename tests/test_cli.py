@@ -1,5 +1,6 @@
-"""4.5: the command line. run_review is replaced, so nothing starts and nothing touches the network."""
+"""4.5/5.6: the command line. run_review is replaced, so nothing starts and nothing touches the network."""
 
+import itertools
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -8,11 +9,12 @@ import pytest
 
 from reviewer import cli
 from reviewer.config import ConfigError
+from reviewer.llm import LLMError
 from reviewer.mcp_clients import MCPConnectionError, MCPToolError
 from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError, GitHubAuthError, PRNotFoundError
 from reviewer.nodes.static_scan import StaticScanError
-from reviewer.state import Finding, PRInfo, PRRef
+from reviewer.state import DroppedFinding, Finding, PRInfo, PRRef
 
 PR1 = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
 SHA = "f9a83a2c88ab287eb1cb8a0e48f07b75d182da23"
@@ -21,13 +23,15 @@ B608 = Finding(file="shop/catalog.py", line=55, category="security", severity="m
                evidence="f\"SELECT ... WHERE name = '{name}'\"", source="bandit", rule_id="B608")
 
 
-def final_state(findings=(), title="Add exact name lookup to the catalog", files=("shop/catalog.py",)):
+def final_state(findings=(), title="Add exact name lookup to the catalog", files=("shop/catalog.py",), dropped=()):
     return {
         "pr": PR1,
         "pr_info": PRInfo(title=title, author="Himanshi0665", head_sha=SHA, base_ref="main",
                           url="https://github.com/Himanshi0665/demo-repo/pull/1", ci_status="success"),
         "changed_files": list(files), "changed_lines": {}, "repo_dir": f"demo-repo-{SHA}",
-        "static_findings": list(findings),
+        "static_findings": [f for f in findings if f.source != "llm"],
+        "final_findings": list(findings),
+        "dropped_findings": list(dropped),
     }
 
 
@@ -38,15 +42,22 @@ def env(monkeypatch, tmp_path):
     for key in ("GITHUB_READ_TOKEN", "GITHUB_WRITE_TOKEN", "GITHUB_MCP_SERVER_PATH", "WORKSPACE_DIR"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ALLOWED_REPOS", "Himanshi0665/demo-repo")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_TESTONLY_cli_key_0123456789")
+    monkeypatch.setenv("LLM_CACHE", "false")
+    monkeypatch.delenv("LLM_MODEL", raising=False)
     calls = []
     result = {"state": final_state([B608]), "error": None}
 
-    async def fake_run_review(settings, pr):
+    async def fake_run_review(settings, pr, llm):
         calls.append(pr)
+        llm.calls, llm.cache_hits, llm.tokens = 3, 2, 4660  # as if the review used the LLM
         if result["error"]:
             raise result["error"]
         return result["state"]
 
+    clock = itertools.cycle([100.0, 124.06])  # start, end of each run
+    monkeypatch.setattr(cli, "monotonic", lambda: next(clock))
     monkeypatch.setattr(cli, "run_review", fake_run_review)
     return SimpleNamespace(calls=calls, result=result)
 
@@ -60,10 +71,13 @@ def test_review_prints_the_findings(env, capsys):
         "Himanshi0665/demo-repo PR #1: Add exact name lookup to the catalog\n"
         "by Himanshi0665, head f9a83a2, CI success, 1 Python file(s) changed\n"
         "\n"
-        "Static findings (1):\n"
-        "  shop/catalog.py:55  security/medium  bandit B608\n"
+        "Findings (1): 0 high, 1 medium, 0 low\n"
+        "MEDIUM\n"
+        "  shop/catalog.py:55  security  bandit B608\n"
         "    B608 hardcoded_sql_expressions: Possible SQL injection.\n"
         "    > f\"SELECT ... WHERE name = '{name}'\"\n"
+        "\n"
+        "LLM groq openai/gpt-oss-120b: 3 call(s) (+2 from cache), 4,660 tokens. Total time 24.1 s.\n"
     )
 
 
@@ -72,7 +86,7 @@ def test_no_findings(env, capsys):
 
     assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
 
-    assert capsys.readouterr().out.endswith("\nStatic findings: none\n")
+    assert "\nFindings: none\n\nLLM groq" in capsys.readouterr().out
 
 
 def test_allowed_repo_names_ignore_case(env):
@@ -129,6 +143,7 @@ def test_bad_arguments_exit_2_without_starting(env, args):
     FetchPRError("Unexpected get response for Himanshi0665/demo-repo#1"),
     CheckoutError("Could not check out Himanshi0665/demo-repo at f9a83a2: fatal: not our ref"),
     StaticScanError("Unexpected run_lint response"),
+    LLMError("groq rate limit reached (HTTP 429) after 2 retries; try again later"),
 ])
 def test_known_errors_are_one_line_and_exit_1(env, capsys, error):
     env.result["error"] = error
@@ -158,12 +173,12 @@ def test_invalid_env_is_a_known_error(env, monkeypatch, capsys):
 
 def test_no_python_files_is_a_normal_result(env, capsys):
     state = final_state(files=())
-    del state["repo_dir"], state["static_findings"]  # the graph stopped after fetch_pr
-    env.result["state"] = state
+    del state["repo_dir"], state["static_findings"], state["final_findings"], state["dropped_findings"]
+    env.result["state"] = state  # the graph stopped after fetch_pr
 
     assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
 
-    assert capsys.readouterr().out.splitlines()[-2:] == [
+    assert capsys.readouterr().out.splitlines()[-4:-2] == [
         "", "No Python files changed in this PR; nothing to review (only .py files are reviewed, D13)."]
 
 
@@ -212,7 +227,7 @@ def test_every_printed_pr_text_is_escaped(env, capsys):
     assert "\x1b" not in out and "\x07" not in out
     assert "PR #1: Fix \\x1b[1Atypo" in out
     assert "by me\\x1b[0m," in out
-    assert "  shop/x\\x1b[2J.py:3  bug/low  ruff E722" in out
+    assert "  shop/x\\x1b[2J.py:3  bug  ruff E722" in out
     assert "    > except:  # \\x1b[8m\n    > hidden" in out  # evidence keeps its line breaks
 
 
@@ -232,3 +247,57 @@ def test_module_entry_point_help():
 
     assert done.returncode == 0
     assert "owner/repo" in done.stdout and "ALLOWED_REPOS" in done.stdout
+
+
+# --- 5.6: severity groups, stats, --debug ---------------------------------------------------------------------
+
+
+def llm_finding(line, severity, category="bug", file="shop/orders.py"):
+    return Finding(file=file, line=line, category=category, severity=severity, message=f"m{line}",
+                   evidence=f"e{line}", source="llm")
+
+
+def test_findings_are_grouped_by_severity(env, capsys):
+    findings = [llm_finding(9, "low"), B608, llm_finding(68, "high", "error_handling"), llm_finding(3, "high")]
+    env.result["state"] = final_state(findings)
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[3] == "Findings (4): 2 high, 1 medium, 1 low"
+    headers = [(i, line) for i, line in enumerate(out) if line in ("HIGH", "MEDIUM", "LOW")]
+    assert [h for _, h in headers] == ["HIGH", "MEDIUM", "LOW"]
+    firsts = [out[i + 1] for i, _ in headers]
+    assert firsts == ["  shop/orders.py:3  bug  llm", "  shop/catalog.py:55  security  bandit B608",
+                      "  shop/orders.py:9  bug  llm"]
+    assert "  shop/orders.py:68  error_handling  llm" in out
+
+
+def test_dropped_findings_only_with_debug(env, capsys):
+    repeat = llm_finding(55, "high", "security", file="shop/catalog.py")
+    dropped = [DroppedFinding(finding=repeat, reason="duplicate of bandit B608 at shop/catalog.py:55"),
+               DroppedFinding(finding=llm_finding(7, "low"), reason="LLM check: \x1b[2Jweak")]
+    env.result["state"] = final_state([B608], dropped=dropped)
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+    assert "Dropped" not in capsys.readouterr().out
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1", "--debug"]) == 0
+    out = capsys.readouterr().out
+    assert ("\nDropped (2):\n"
+            "  shop/catalog.py:55  security  llm: duplicate of bandit B608 at shop/catalog.py:55\n"
+            "  shop/orders.py:7  bug  llm: LLM check: \\x1b[2Jweak\n") in out
+
+
+def test_debug_with_nothing_dropped(env, capsys):
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1", "--debug"]) == 0
+    assert "\nDropped: none\n" in capsys.readouterr().out
+
+
+def test_missing_llm_key_is_reported_before_anything_starts(env, monkeypatch, capsys):
+    monkeypatch.delenv("GROQ_API_KEY")
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 1
+
+    assert env.calls == []
+    assert capsys.readouterr().err.splitlines()[-1].startswith("Error: Missing required setting: GROQ_API_KEY")

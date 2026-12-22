@@ -5,8 +5,10 @@ functions, at most MAX_CHANGED_CODE_LINES) and put inside the first message's JS
 the model 1-2 rounds of reading.
 
 Each round is one LLM call. The model may call read_code, find_callers and find_tests_for on our Code Analysis
-server, and ends by calling report_findings. The loop stops after `max_rounds` (MAX_AGENT_ROUNDS, D8); the last
-round offers only report_findings.
+server, and ends by calling report_findings. The loop stops after `max_rounds` (MAX_AGENT_ROUNDS, D8). The last
+round adds "Last round: call report_findings now." but still offers every tool (5.6): offering only
+report_findings made Groq reject the request (HTTP 400, "attempted to call tool 'find_tests_for' which was not in
+request.tools"), because the model still called a tool it had planned to use.
 
 How MCP tools reach the LLM (decided in 5.3): short tool definitions written here, not the server's own
 schemas (about 1,350 tokens for all 6). `repo_dir` is not a parameter: the node fills it in, so the model cannot
@@ -222,12 +224,10 @@ async def investigate(state: ReviewState, analysis: Client, llm: LLM, max_rounds
         {"role": "user", "content": investigate_user_message(state, changed_code, not_shown)},
     ]
     for round_number in range(1, max_rounds + 1):
-        tools = TOOLS
         if round_number == max_rounds:
-            messages.append({"role": "user", "content": LAST_ROUND})
-            tools = [REPORT_FINDINGS_TOOL]
+            messages.append({"role": "user", "content": LAST_ROUND})  # same tools: see the module docstring
         tokens_before = llm.tokens
-        reply = await llm.chat(messages, tools)
+        reply = await llm.chat(messages, TOOLS)
         names = [call.name[:50] for call in reply.tool_calls]
         logger.info("investigate round %d: %d tokens, tools %s", round_number, llm.tokens - tokens_before, names)
 
@@ -247,50 +247,3 @@ async def investigate(state: ReviewState, analysis: Client, llm: LLM, max_rounds
 
     logger.warning("investigate: no report_findings after %d rounds; no candidate findings", max_rounds)
     return {"candidate_findings": []}
-
-
-# --- live demo (5.3): `uv run python -m reviewer.nodes.investigate owner/repo N` -----------------------------
-
-
-async def demo(repo: str, number: int) -> None:
-    """Steps 1-3 of the graph, then investigate. Prints the candidate findings and the LLM usage."""
-    from reviewer.cli import check_allowed, parse_pr, safe
-    from reviewer.config import load_settings
-    from reviewer.graph import ReviewContext, build_graph
-    from reviewer.llm import create_llm
-    from reviewer.mcp_clients import open_servers
-
-    settings = load_settings()
-    pr = parse_pr(repo, number)
-    check_allowed(settings, pr)
-    llm = create_llm(settings)
-    workspace = settings.workspace_dir.resolve()
-    workspace.mkdir(parents=True, exist_ok=True)
-    async with open_servers(settings, workspace) as servers:
-        context = ReviewContext(github=servers.github, analysis=servers.analysis, workspace_dir=workspace)
-        state = await build_graph().ainvoke({"pr": pr}, context=context)
-        if not state.get("changed_files"):
-            print("No Python files changed.")
-            return
-        result = await investigate(state, servers.analysis, llm, settings.max_agent_rounds)
-
-    print(f"{pr.full_name}#{pr.number}: {len(result['candidate_findings'])} candidate finding(s)")
-    for f in result["candidate_findings"]:
-        print(f"  {safe(f.file)}:{f.line} {f.category}/{f.severity}: {safe(f.message)}")
-        print(f"    evidence: {safe(f.evidence)}")
-    print(f"LLM {llm.provider.name} {llm.model}: {llm.calls} call(s), {llm.cache_hits} cache hit(s), "
-          f"{llm.tokens} tokens")
-
-
-if __name__ == "__main__":
-    import asyncio
-    import sys
-
-    from reviewer.logging_setup import setup_logging
-
-    setup_logging("WARNING")
-    logging.getLogger(__name__).setLevel(logging.INFO)
-    if len(sys.argv) != 3:
-        print("Usage: python -m reviewer.nodes.investigate owner/repo N", file=sys.stderr)
-        sys.exit(2)
-    asyncio.run(demo(sys.argv[1], int(sys.argv[2])))

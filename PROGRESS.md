@@ -11,7 +11,8 @@
 - **Done:** Sub-phase 5.3 (node: investigate)
 - **Done:** Sub-phase 5.4 (validate: code checks)
 - **Done:** Sub-phase 5.5 (validate: LLM check)
-- **Next:** Sub-phase 5.6 (wire into graph and CLI)
+- **In progress:** Sub-phase 5.6 (wire into graph and CLI). Built and committed as part 1 (Groq verified); Gemini
+  pacing added; **the Gemini runs are next, on a fresh day's quota** (see Open questions).
 
 ## Open questions
 - **ANSWERED in 5.5: the judge rejected PR #2's planted bug** (`shop/orders.py:68`), reason *"Speculative about
@@ -30,19 +31,25 @@
 - **ANSWERED in 5.3: tool definitions vs Groq's 8K tokens/min, and numbered lines for read_code** (see
   Decisions 5.3). Measured per round in Sub-phase 5.3.
 - **ANSWERED in 5.4: PR #1's repeated B608 is removed** by the duplicate check (see Decisions 5.4).
-- **5.6 MUST keep the dropped findings and their reasons (your instruction, 5.4)** somewhere the 7.5 error
-  analysis can use them (e.g. a state key, or the run's debug output saved to a file). Today `check_findings`
-  only returns them (`CodeChecks.dropped`, each a `Dropped(finding, reason)`) and logs `file:line: reason` at
-  INFO. 5.5's LLM check adds its own reasons to the same list.
-- **5.6 MUST remove `repo_dir` from the first message (approved by you after 5.3).** The model no longer passes
-  `repo_dir` (the node fills it in), so the key only costs a few tokens and could make the model add it to tool
-  arguments (harmless: extra keys are dropped). In 5.6: drop it from `investigate_user_message` and update the
-  exact first-message tests in `tests/test_prompts.py`. (This changes the cache key, so earlier cached replies
-  are no longer used.)
-- **5.6: the last round's "only report_findings" is not yet tested live on Gemini.** On that round the earlier
-  tool calls stay in the conversation while only `report_findings` is offered. No demo PR reached the last round
-  on Groq either (tested with the fake LLM only). Check on Gemini in 5.6; if it refuses, keep all tools on the
-  last round and rely on the "Last round" message.
+- **ANSWERED in 5.6: dropped findings are kept** in the state key `dropped_findings` (`DroppedFinding(finding,
+  reason)`, checkpoint-safe), and shown by `--debug` (see Decisions 5.6).
+- **ANSWERED in 5.6: `repo_dir` was removed from the first message.**
+- **ANSWERED in 5.6: the last round no longer offers only `report_findings`** (see Decisions 5.6). Tested live on
+  Groq; it failed with "only report_findings" and works with all tools.
+- **5.6 (OPEN): the Gemini runs (PRs 1-3 and the `MAX_AGENT_ROUNDS=2` check) are still to do, on a fresh day's
+  quota (your decision).** First try on 2026-12-23: two 60 s timeouts, then HTTP 503 ("This model is currently
+  experiencing high demand"). Second try (2 minutes later): rounds 1-3 worked after one timeout and two 503s, then
+  round 4 got HTTP 429 three times. Cause: 5 requests within about 90 s, over Gemini's 5 requests/minute; the retry
+  waits were 2 s and 4 s (Gemini sends no `Retry-After`), so retries could not get under a per-minute limit. About
+  12 Gemini attempts were used that day. **Fixed (approved): pacing in `reviewer/llm.py`** (see Decisions 5.6).
+  Plan for the runs: one PR at a time, budget about 11 calls of 20, stop if the quota runs out.
+- **Phase 7: Gemini runs will be slow (your note, 5.6).** With the 13 s gap, a Gemini review takes about 1-2
+  minutes (4-6 LLM calls), and 5 requests/minute plus 20/day bound a Phase 7 run. Plan Gemini eval runs over
+  several days, use the cache, or a paid plan (see the free-tier notes below).
+- **Phase 7: count how often a PR reaches the last round without a report (your note, 5.6).** That path keeps no
+  LLM findings for the PR (warning "investigate: no report_findings after N rounds"), so it is a recall loss to
+  measure. Since 5.6 the last round offers all tools, so the model may still call a tool there instead of
+  reporting.
 - **ANSWERED in 5.4: a missing_test on a def line outside the diff is accepted** when it is the def of a function
   that contains changed lines (see Decisions 5.4).
 - **5.3 / Phase 7: the free-tier limits are tight (read live in 5.1, as asked).**
@@ -641,6 +648,36 @@
   - The `validate` demo now runs the LLM check too and prints kept findings with the judge's reason, and all
     dropped findings (code checks and LLM check) with their reasons.
 
+- **5.6, graph and CLI (plan approved):**
+  - **Graph:** fetch_pr -> checkout -> static_scan -> **investigate -> validate** -> END (no Python files: END after
+    fetch_pr). `ReviewContext` has `llm` and `max_rounds`; `run_review(settings, pr, llm)`. The `validate` node
+    (`reviewer/nodes/validate.py`) runs the code checks, then the LLM check, and writes `final_findings` (static +
+    surviving LLM findings, sorted by file and line) and `dropped_findings`.
+  - **Dropped findings for 7.5 (MUST):** state key `dropped_findings: list[DroppedFinding]`; `DroppedFinding(finding,
+    reason)` is a Pydantic model in `state.py` (in `CHECKPOINT_TYPES`; nested Finding restored in strict mode). It
+    replaces 5.4's `Dropped` dataclass.
+  - **`repo_dir` removed from the first message (MUST).**
+  - **CLI:** findings grouped HIGH / MEDIUM / LOW (each by file and line) with a count line; then
+    `LLM <provider> <model>: N call(s) (+M from cache), T tokens. Total time S s.`; `--debug` adds "Dropped (n):"
+    with each finding's place, category, source and reason (your answer 2: nothing else changes). The judge's
+    reasons for kept findings are not shown (your answer 3). The LLM is created before any server starts, so a
+    missing key is a one-line error; `LLMError` is a known error (one line, exit 1). The provider for a run can be
+    set with `LLM_PROVIDER=gemini` on the command line (environment variables override `.env`).
+  - **Removed (approved mid-build):** the 5.3/5.4 demos (`python -m reviewer.nodes.investigate` / `.validate`); the
+    CLI with `--debug` does the same.
+  - **Last round: all tools stay offered (option 1, approved after a live failure).** Root cause: with only
+    `report_findings` offered on the last round, gpt-oss still called `find_tests_for` (it had planned it), and
+    **Groq validates tool calls against `request.tools` on its server and rejected the whole request** (HTTP 400:
+    "Tool call validation failed: attempted to call tool 'find_tests_for' which was not in request.tools"), which
+    stopped the review. Why option 1: provider-neutral, no new API feature (a named `tool_choice` is documented by
+    Groq but not by Gemini's OpenAI layer), and the worst case is the existing "no report" warning instead of a
+    crash. The "Last round: call report_findings now." message stays.
+  - **Gemini pacing (approved after the 429s):** `Provider.min_interval_seconds` (Gemini 13 s = under 5 requests
+    per minute with a margin; Groq 0). `LLM._pace()` waits before every request, retries included, until that gap
+    has passed since the last request (`time.monotonic`); cache hits send nothing and wait for nothing. A 429
+    without `Retry-After` now waits 30 s (`RATE_LIMIT_WAIT_SECONDS`, was 2 s then 4 s); 503/504/timeouts keep 2 s
+    then 4 s; `Retry-After` is still used when sent (capped at 30 s). **A Gemini review takes about 1-2 minutes.**
+
 ## Known limitations
 - **The judge is the same model that made the findings (your note, 5.5): self-agreement bias.** It may accept
   its own model's mistakes too easily (and, as on PR #2, it can also be stricter than the finder). Phase 7 can
@@ -706,6 +743,36 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 5.6: Wire into graph and CLI (in progress: Gemini runs next)
+What works now:
+- Graph steps 1-5, `dropped_findings`, the CLI report (design under Decisions 5.6).
+- **Live on Groq** (`python -m reviewer review Himanshi0665/demo-repo N --debug`, 2026-12-23, new cache keys
+  after the `repo_dir` removal):
+
+  | PR | Final findings | Dropped (reason) | LLM calls | Tokens | Time |
+  |---|---|---|---|---|---|
+  | #1 | `shop/catalog.py:55` security, bandit B608 (MEDIUM) | LLM repeat at 55: duplicate of bandit B608 | 1 | 1,323 | 5.7 s |
+  | #2 | `shop/orders.py:68` error_handling, llm (MEDIUM) | none | 4 | 6,694 | 7.8 s |
+  | #3 | `shop/pricing.py:24` missing_test, llm (MEDIUM) | none | 3 | 3,812 | 7.8 s |
+
+  All 3 planted bugs are in the final findings. **Cache re-run:** 0 calls for all 3 (1, 4 and 3 cache hits).
+- **Last-round check on Groq (PR #2, `MAX_AGENT_ROUNDS=2`):** with only `report_findings` on the last round ->
+  HTTP 400 and the review stopped (root cause under Decisions 5.6). After option 1 -> round 1 `read_code`, round 2
+  report, the finding kept, 2 calls.
+- **Gemini: not done yet** (see Open questions): overload (timeouts, 503) and 429 at 5 requests/minute. Pacing
+  added (13 s gap, 30 s after a 429); tests: 4 new (Gemini requests 13 s apart, Groq not paced, cache hits not
+  paced, the values) and 5 updated retry tests (a fake clock that moves when the fake sleep runs). Break-checks:
+  no Gemini pacing; the last request never recorded; a 429 back to 2 s.
+- **Tests:** **809 passed** (after the last-round change and the pacing); ruff clean; new or updated:
+  the full graph on demo PR #1 offline with a scripted LLM (B608 kept, the LLM repeat and a judge-rejected finding
+  in `dropped_findings`), the context fields, `run_review` with the LLM, the `validate` node, `DroppedFinding`
+  (valid, empty reason refused, nested serializer round trip, strict-mode checkpoint), CLI severity groups, the
+  stats line, `--debug`, `LLMError`, a missing key before anything starts, no `repo_dir` in the first message.
+- **Break-checks** (each made a test fail, then restored): validate not in the graph; static findings not in
+  `final_findings`; code-check drops lost; Dropped always shown; `LLMError` not a known error; `repo_dir` back;
+  `DroppedFinding` not in `CHECKPOINT_TYPES`.
+- **Requests used on 2026-12-23:** Groq about 38 of 100 (13 in 5.6); Gemini about 12 attempts.
 
 ## Sub-phase 5.5: Validate, LLM check (done)
 What works now:
@@ -1820,7 +1887,6 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 5.6: wire steps 4-5 into the graph; the CLI groups findings by severity and shows the LLM call count
-  and total time. Also (recorded MUSTs): keep the dropped findings and reasons for 7.5, and remove `repo_dir`
-  from the first message; check the last round's report-only tools on Gemini. Done when the full run works on all
-  3 demo PRs with both Groq and Gemini. Then the Phase 5 interview questions.
+- Finish Sub-phase 5.6 on a fresh Gemini quota: `LLM_PROVIDER=gemini python -m reviewer review
+  Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; budget about 11
+  of 20 requests. Then mark 5.6 done and ask the Phase 5 interview questions.

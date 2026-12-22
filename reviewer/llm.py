@@ -19,6 +19,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import httpx
@@ -35,6 +36,9 @@ class Provider:
     base_url: str
     default_model: str
     key_setting: str
+    # Least time between two requests (5.6). Gemini's free tier allows 5 requests per minute; an agent loop sends
+    # several in a row, and Gemini sends no rate-limit or Retry-After headers, so the client spaces them itself.
+    min_interval_seconds: float = 0.0
 
 
 PROVIDERS = {
@@ -42,7 +46,7 @@ PROVIDERS = {
     "groq": Provider("groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "GROQ_API_KEY"),
     # Gemini: the OpenAI compatibility layer ("still in beta" per Google's docs); newest stable Flash.
     "gemini": Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash",
-                       "GEMINI_API_KEY"),
+                       "GEMINI_API_KEY", min_interval_seconds=13.0),  # 5/minute = one per 12 s, plus a margin
 }
 
 TEMPERATURE = 0  # repeatable answers, and a useful cache (Groq turns 0 into 1e-8)
@@ -50,6 +54,7 @@ REQUEST_TIMEOUT_SECONDS = 60.0
 MAX_RETRIES = 2  # per call, for the statuses below and for timeouts (all share this budget)
 RETRY_STATUSES = frozenset({429, 503, 504})  # rate limit; "high demand" / gateway timeout (seen live, Gemini)
 MAX_RETRY_WAIT_SECONDS = 30.0
+RATE_LIMIT_WAIT_SECONDS = 30.0  # after a 429 without Retry-After: a per-minute limit needs a long wait (5.6)
 CACHE_DIR = Path(".llm_cache")  # git-ignored; delete it to clear the cache
 MAX_ERROR_DETAIL = 200
 
@@ -120,6 +125,7 @@ class LLM:
     cache_hits: int = 0
     tokens: int = 0  # prompt + completion tokens of real replies, from `usage` (5.3); cache hits add nothing
     rate_limits: dict[str, str] = field(default_factory=dict)  # x-ratelimit-limit-* of the last response
+    _last_request: float | None = field(default=None, init=False, repr=False, compare=False)  # monotonic time
 
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> LLMReply:
         body: dict[str, Any] = {"model": self.model, "messages": messages, "temperature": TEMPERATURE}
@@ -146,6 +152,8 @@ class LLM:
                                      transport=self.transport) as client:
             for attempt in range(MAX_RETRIES + 1):
                 last_try = attempt == MAX_RETRIES
+                await self._pace()
+                self._last_request = monotonic()
                 try:
                     response = await client.post("/chat/completions", json=body, headers=headers)
                 except httpx.TimeoutException:
@@ -166,6 +174,15 @@ class LLM:
                 self.tokens += _used_tokens(response)
                 return message
         raise AssertionError("unreachable")  # the loop always returns or raises
+
+    async def _pace(self) -> None:
+        """Wait until min_interval_seconds have passed since the last request (retries included)."""
+        if self._last_request is None or not self.provider.min_interval_seconds:
+            return
+        wait = self._last_request + self.provider.min_interval_seconds - monotonic()
+        if wait > 0:
+            logger.info("%s: waiting %.0fs between requests (rate limit)", self.provider.name, wait)
+            await asyncio.sleep(wait)
 
     async def _wait(self, response: httpx.Response | None, attempt: int, reason: str) -> None:
         wait = _retry_wait(response, attempt)
@@ -230,11 +247,13 @@ def _used_tokens(response: httpx.Response) -> int:
 
 
 def _retry_wait(response: httpx.Response | None, attempt: int) -> float:
-    """Retry-After if the provider sent one, else 2 s then 4 s; never more than MAX_RETRY_WAIT_SECONDS."""
+    """Retry-After if the provider sent one; else 30 s after a 429 (a per-minute limit), or 2 s then 4 s after a
+    503/504/timeout. Never more than MAX_RETRY_WAIT_SECONDS."""
     try:
         wait = float(response.headers.get("retry-after", "") if response is not None else "")
     except ValueError:
-        wait = 2.0 ** (attempt + 1)
+        is_rate_limit = response is not None and response.status_code == 429
+        wait = RATE_LIMIT_WAIT_SECONDS if is_rate_limit else 2.0 ** (attempt + 1)
     return min(max(wait, 0.0), MAX_RETRY_WAIT_SECONDS)
 
 

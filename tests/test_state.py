@@ -13,7 +13,14 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
 
 from reviewer import state as state_module
-from reviewer.state import CHECKPOINT_TYPES, Finding, PRInfo, PRRef, ReviewState
+from reviewer.state import (
+    CHECKPOINT_TYPES,
+    DroppedFinding,
+    Finding,
+    PRInfo,
+    PRRef,
+    ReviewState,
+)
 
 FINDING = {
     "file": "shop/catalog.py",
@@ -203,21 +210,22 @@ def test_every_model_in_state_is_in_checkpoint_types():
         if issubclass(cls, BaseModel) and cls.__module__ == state_module.__name__ and not name.startswith("_")
     }
 
-    assert len(defined) >= 3  # the scan really finds the models (PRRef, PRInfo, Finding today)
+    assert len(defined) >= 4  # the scan really finds the models (PRRef, PRInfo, Finding, DroppedFinding)
     assert defined == set(CHECKPOINT_TYPES), f"add to CHECKPOINT_TYPES: {defined - set(CHECKPOINT_TYPES)}"
 
 
 STRICT_CHECK = """
 import json
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from reviewer.state import CHECKPOINT_TYPES, Finding, PRInfo, PRRef
+from reviewer.state import CHECKPOINT_TYPES, DroppedFinding, Finding, PRInfo, PRRef
 
+finding = Finding(file="a.py", line=1, category="bug", severity="low", message="m", evidence="e", source="llm")
 values = {
     "PRRef": PRRef(owner="a", repo="b", number=1),
     "PRInfo": PRInfo(title="t", author="u", head_sha="0" * 40, base_ref="main",
                      url="https://github.com/a/b/pull/1", ci_status="none"),
-    "Finding": Finding(file="a.py", line=1, category="bug", severity="low", message="m",
-                       evidence="e", source="llm"),
+    "Finding": finding,
+    "DroppedFinding": DroppedFinding(finding=finding, reason="LLM check: weak"),
 }
 allowed = JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES)
 plain = JsonPlusSerializer()
@@ -251,3 +259,21 @@ def test_default_serializer_restores_the_model_types():
 
     assert restored == state
     assert type(restored["final_findings"][0]) is Finding
+
+
+def test_dropped_finding_keeps_the_finding_and_a_reason():
+    finding = Finding(**FINDING)
+    dropped = DroppedFinding(finding=finding, reason="duplicate of bandit B608 at shop/catalog.py:55")
+
+    assert dropped.finding == finding
+    with pytest.raises(ValidationError):
+        DroppedFinding(finding=finding, reason="")
+
+
+def test_dropped_findings_survive_the_default_serializer_nested():
+    serde = JsonPlusSerializer()
+    state = {"dropped_findings": [DroppedFinding(finding=Finding(**FINDING), reason="r")]}
+
+    restored = serde.loads_typed(serde.dumps_typed(state))
+
+    assert restored == state and type(restored["dropped_findings"][0].finding) is Finding

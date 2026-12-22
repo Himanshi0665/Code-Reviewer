@@ -22,7 +22,6 @@ from reviewer.nodes.investigate import (
     investigate,
     read_changed_code,
 )
-from reviewer.prompts import REPORT_FINDINGS_TOOL
 from reviewer.state import Finding, PRInfo
 
 FIXTURES = (Path(__file__).parent / "fixtures").resolve()
@@ -291,13 +290,14 @@ async def test_a_text_reply_gets_one_nudge(repo):
 
 
 @pytest.mark.anyio
-async def test_rounds_are_capped_and_the_last_round_offers_only_report(repo, caplog):
+async def test_rounds_are_capped_and_the_last_round_asks_for_the_report_with_all_tools(repo, caplog):
     llm = FakeLLM(tools(call("find_tests_for", {"function_name": "small"})))  # never reports
 
     assert await run(state_for("repo", {"app.py": [5]}), llm, max_rounds=3) == []
 
     assert llm.calls == 3
-    assert [offered for _, offered in llm.sent] == [TOOLS, TOOLS, [REPORT_FINDINGS_TOOL]]
+    # all tools on every round (5.6): Groq rejects a call to a tool that is not offered (HTTP 400)
+    assert [offered for _, offered in llm.sent] == [TOOLS, TOOLS, TOOLS]
     assert llm.sent[2][0][-1] == {"role": "user", "content": LAST_ROUND}
     assert "no report_findings after 3 rounds" in caplog.text
 
@@ -309,7 +309,7 @@ async def test_one_round_only_asks_for_the_report_at_once(repo):
     await run(state_for("repo", {"app.py": [5]}), llm, max_rounds=1)
 
     messages, offered = llm.sent[0]
-    assert offered == [REPORT_FINDINGS_TOOL] and messages[-1]["content"] == LAST_ROUND
+    assert offered == TOOLS and messages[-1]["content"] == LAST_ROUND
 
 
 @pytest.mark.anyio

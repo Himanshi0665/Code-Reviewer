@@ -88,6 +88,14 @@ class Finding(_Model):
         return text
 
 
+class DroppedFinding(_Model):
+    """A finding that validate removed, and why (5.4 code checks, 5.5 "LLM check: ..."). Kept in the state for the
+    7.5 error analysis (5.6)."""
+
+    finding: Finding
+    reason: str = Field(min_length=1)
+
+
 # Model types that may be restored from a checkpoint, as (module, class name) pairs.
 # 6.1 MUST pass this to the checkpointer: JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES).
 # Without it, langgraph 1.3.2 logs "Deserializing unregistered type ... will be blocked in a future
@@ -97,6 +105,7 @@ CHECKPOINT_TYPES: list[tuple[str, str]] = [
     (__name__, PRRef.__name__),
     (__name__, PRInfo.__name__),
     (__name__, Finding.__name__),
+    (__name__, DroppedFinding.__name__),
 ]
 
 
@@ -110,5 +119,6 @@ class ReviewState(TypedDict, total=False):
     repo_dir: str  # checkout: folder relative to WORKSPACE_DIR (what the MCP tools take)
     static_findings: list[Finding]  # static_scan
     candidate_findings: list[Finding]  # investigate
-    final_findings: list[Finding]  # validate
+    final_findings: list[Finding]  # validate: static findings + the LLM findings that passed both checks
+    dropped_findings: list[DroppedFinding]  # validate: every dropped LLM finding with its reason (for 7.5)
     approval: Approval | None  # human_approval

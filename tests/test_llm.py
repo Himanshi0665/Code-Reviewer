@@ -30,13 +30,16 @@ def clean_env(monkeypatch, tmp_path):
     monkeypatch.setenv("GROQ_API_KEY", GROQ_KEY)
     monkeypatch.setenv("GEMINI_API_KEY", GEMINI_KEY)
     monkeypatch.setattr(llm_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(llm_module, "monotonic", lambda: _no_sleep.now)  # time moves only when we "sleep"
 
 
 async def _no_sleep(seconds):
     _no_sleep.waits.append(seconds)
+    _no_sleep.now += seconds
 
 
 _no_sleep.waits = []
+_no_sleep.now = 1000.0
 
 
 def answer(message, status=200, headers=None):
@@ -222,7 +225,7 @@ async def test_429_without_retry_after_backs_off():
 
     await make(server).chat(HELLO)
 
-    assert _no_sleep.waits == [2.0, 4.0]
+    assert _no_sleep.waits == [30.0, 30.0]  # a per-minute limit needs a long wait (5.6)
 
 
 @pytest.mark.anyio
@@ -313,7 +316,7 @@ async def test_unavailable_or_timeout_is_retried_then_succeeds(first):
     assert (await llm.chat(HELLO)).content == "ok"
 
     assert len(server.requests) == 2 and llm.calls == 2  # a timed-out request counts as a call
-    assert _no_sleep.waits == [2.0]
+    assert _no_sleep.waits == [2.0, 11.0]  # retry wait, then Gemini's 13 s gap since the first request
 
 
 @pytest.mark.anyio
@@ -324,7 +327,7 @@ async def test_503_retry_after_is_respected_and_capped():
 
     await make(server, provider="gemini").chat(HELLO)
 
-    assert _no_sleep.waits == [5.0, 30.0]
+    assert _no_sleep.waits == [5.0, 8.0, 30.0]  # Retry-After, the rest of the 13 s gap, capped Retry-After
 
 
 @pytest.mark.anyio
@@ -350,7 +353,7 @@ async def test_timeouts_after_all_retries():
         await llm.chat(HELLO)
 
     assert len(server.requests) == 3 and llm.calls == 3
-    assert _no_sleep.waits == [2.0, 4.0]
+    assert _no_sleep.waits == [2.0, 11.0, 4.0, 9.0]
 
 
 @pytest.mark.anyio
@@ -533,3 +536,47 @@ async def test_missing_or_odd_usage_counts_zero():
     await llm.chat(HELLO)
 
     assert llm.tokens == 0
+
+
+# --- pacing (5.6) -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_gemini_requests_are_at_least_13_seconds_apart():
+    _no_sleep.waits.clear()
+    llm = make(Server(answer({"content": "ok"})), provider="gemini")
+
+    await llm.chat(HELLO)  # the first request waits for nothing
+    _no_sleep.now += 5  # 5 s of other work (e.g. a tool call)
+    await llm.chat([{"role": "user", "content": "two"}])
+    _no_sleep.now += 20  # long enough already
+    await llm.chat([{"role": "user", "content": "three"}])
+
+    assert _no_sleep.waits == [8.0]
+
+
+@pytest.mark.anyio
+async def test_groq_is_not_paced():
+    _no_sleep.waits.clear()
+    llm = make(Server(answer({"content": "ok"})))
+
+    await llm.chat(HELLO)
+    await llm.chat([{"role": "user", "content": "two"}])
+
+    assert _no_sleep.waits == []
+
+
+@pytest.mark.anyio
+async def test_cache_hits_are_not_paced(tmp_path):
+    _no_sleep.waits.clear()
+    llm = make(Server(answer({"content": "ok"})), provider="gemini", cache_dir=tmp_path / "cache")
+
+    await llm.chat(HELLO)
+    await llm.chat(HELLO)  # from the cache: no request, no wait
+
+    assert (llm.calls, llm.cache_hits, _no_sleep.waits) == (1, 1, [])
+
+
+def test_pacing_values():
+    assert llm_module.PROVIDERS["gemini"].min_interval_seconds == 13.0  # under 5 requests per minute
+    assert llm_module.PROVIDERS["groq"].min_interval_seconds == 0.0

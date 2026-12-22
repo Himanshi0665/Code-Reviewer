@@ -39,7 +39,7 @@ from reviewer.prompts import (
     judge_user_message,
     number_lines,
 )
-from reviewer.state import Finding, ReviewState
+from reviewer.state import DroppedFinding, Finding, ReviewState
 
 logger = logging.getLogger(__name__)
 
@@ -54,21 +54,15 @@ NO_VERDICT = "no verdict from the LLM check (kept)"
 
 
 @dataclass(frozen=True)
-class Dropped:
-    finding: Finding
-    reason: str
-
-
-@dataclass(frozen=True)
 class CodeChecks:
     kept: list[Finding]  # the LLM findings that passed, possibly moved to their evidence line
-    dropped: list[Dropped]
+    dropped: list[DroppedFinding]
 
 
 @dataclass(frozen=True)
 class LLMCheck:
     kept: list[Finding]
-    dropped: list[Dropped]
+    dropped: list[DroppedFinding]
     reasons: list[str]  # the judge's reason for each kept finding, same order as kept (debug output)
 
 
@@ -163,18 +157,18 @@ def _describe(finding: Finding) -> str:
     return f"{who} at {finding.file}:{finding.line}"
 
 
-def remove_duplicates(findings: list[Finding], static: list[Finding]) -> tuple[list[Finding], list[Dropped]]:
+def remove_duplicates(findings: list[Finding], static: list[Finding]) -> tuple[list[Finding], list[DroppedFinding]]:
     """Drop LLM findings near a static finding (same file and category, lines within +-2), then near a more
     severe (or, at equal severity, earlier) LLM finding."""
     kept: list[Finding] = []
-    dropped: list[Dropped] = []
+    dropped: list[DroppedFinding] = []
     for finding in sorted(findings, key=lambda f: (SEVERITY_RANK[f.severity], f.file, f.line)):
         twin = next((s for s in static if _near(finding, s)), None) or next((k for k in kept if _near(finding, k)),
                                                                             None)
         if twin is None:
             kept.append(finding)
         else:
-            dropped.append(Dropped(finding, f"duplicate of {_describe(twin)}"))
+            dropped.append(DroppedFinding(finding=finding, reason=f"duplicate of {_describe(twin)}"))
     return sorted(kept, key=lambda f: (f.file, f.line)), dropped
 
 
@@ -183,12 +177,12 @@ async def check_findings(state: ReviewState, analysis: Client) -> CodeChecks:
     the review); a refused read only drops that finding."""
     checker = _Checker(state, analysis)
     passed: list[Finding] = []
-    dropped: list[Dropped] = []
+    dropped: list[DroppedFinding] = []
     for finding in state.get("candidate_findings", []):
         try:
             passed.append(await checker.check(finding))
         except _Fail as fail:
-            dropped.append(Dropped(finding, str(fail)))
+            dropped.append(DroppedFinding(finding=finding, reason=str(fail)))
     kept, duplicates = remove_duplicates(passed, state.get("static_findings", []))
     dropped += duplicates
     for item in dropped:
@@ -257,7 +251,7 @@ async def llm_check(state: ReviewState, findings: list[Finding], analysis: Clien
 
     kept: list[Finding] = []
     reasons: list[str] = []
-    dropped: list[Dropped] = []
+    dropped: list[DroppedFinding] = []
     for number, finding in enumerate(findings, start=1):
         keep, reason = verdicts.get(number, (True, NO_VERDICT))
         logger.debug("LLM check %r:%d keep=%s reason=%r", finding.file, finding.line, keep, reason)
@@ -265,7 +259,7 @@ async def llm_check(state: ReviewState, findings: list[Finding], analysis: Clien
             kept.append(finding)
             reasons.append(reason)
         else:
-            dropped.append(Dropped(finding, LLM_CHECK + reason))
+            dropped.append(DroppedFinding(finding=finding, reason=LLM_CHECK + reason))
     missing = len(findings) - len(verdicts)
     if missing:
         logger.warning("LLM check: no verdict for %d finding(s); kept", missing)
@@ -273,53 +267,13 @@ async def llm_check(state: ReviewState, findings: list[Finding], analysis: Clien
     return LLMCheck(kept=kept, dropped=dropped, reasons=reasons)
 
 
-# --- live demo (5.4, 5.5): `uv run python -m reviewer.nodes.validate owner/repo N` -------------------------------
+# --- the graph node (5.6) -------------------------------------------------------------------------------------
 
 
-async def demo(repo: str, number: int) -> None:
-    """Steps 1-4 (the LLM replies come from the cache when unchanged), the code checks, then the LLM check."""
-    from reviewer.cli import check_allowed, parse_pr, safe
-    from reviewer.config import load_settings
-    from reviewer.graph import ReviewContext, build_graph
-    from reviewer.llm import create_llm
-    from reviewer.mcp_clients import open_servers
-    from reviewer.nodes.investigate import investigate
-
-    settings = load_settings()
-    pr = parse_pr(repo, number)
-    check_allowed(settings, pr)
-    llm = create_llm(settings)
-    workspace = settings.workspace_dir.resolve()
-    workspace.mkdir(parents=True, exist_ok=True)
-    async with open_servers(settings, workspace) as servers:
-        context = ReviewContext(github=servers.github, analysis=servers.analysis, workspace_dir=workspace)
-        state = await build_graph().ainvoke({"pr": pr}, context=context)
-        if not state.get("changed_files"):
-            print("No Python files changed.")
-            return
-        state.update(await investigate(state, servers.analysis, llm, settings.max_agent_rounds))
-        checks = await check_findings(state, servers.analysis)
-        judged = await llm_check(state, checks.kept, servers.analysis, llm)
-
-    print(f"{pr.full_name}#{pr.number}: {len(state['static_findings'])} static, "
-          f"{len(state['candidate_findings'])} LLM candidate(s), {len(checks.kept)} after code checks, "
-          f"{len(judged.kept)} after the LLM check")
-    for f, reason in zip(judged.kept, judged.reasons, strict=True):
-        print(f"  kept     {safe(f.file)}:{f.line} {f.category}/{f.severity}: {safe(f.message)}")
-        print(f"           judge: {safe(reason)}")
-    for d in [*checks.dropped, *judged.dropped]:
-        print(f"  dropped  {safe(d.finding.file)}:{d.finding.line} {d.finding.category}: {safe(d.reason)}")
-    print(f"LLM {llm.provider.name}: {llm.calls} call(s), {llm.cache_hits} cache hit(s)")
-
-
-if __name__ == "__main__":
-    import asyncio
-    import sys
-
-    from reviewer.logging_setup import setup_logging
-
-    setup_logging("WARNING")
-    if len(sys.argv) != 3:
-        print("Usage: python -m reviewer.nodes.validate owner/repo N", file=sys.stderr)
-        sys.exit(2)
-    asyncio.run(demo(sys.argv[1], int(sys.argv[2])))
+async def validate(state: ReviewState, analysis: Client, llm: LLM) -> dict[str, list]:
+    """Step 5: the code checks, then the LLM check. final_findings = the static findings + the LLM findings that
+    passed both, sorted by file and line; dropped_findings = every dropped finding with its reason (for 7.5)."""
+    checks = await check_findings(state, analysis)
+    judged = await llm_check(state, checks.kept, analysis, llm)
+    final = sorted([*state.get("static_findings", []), *judged.kept], key=lambda f: (f.file, f.line, f.source))
+    return {"final_findings": final, "dropped_findings": [*checks.dropped, *judged.dropped]}

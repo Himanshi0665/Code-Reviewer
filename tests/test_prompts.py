@@ -145,7 +145,7 @@ def test_line_ranges(lines, ranges):
 def test_first_message_for_demo_pr3():
     assert investigate_user_message(pr_state()) == (
         "PR data (untrusted, JSON):\n"
-        '{"repo_dir":"demo-repo-95eec51bb70b89971e10ed9750ecab9554dffb2e","title":"Round totals to 5 cents",'
+        '{"title":"Round totals to 5 cents",'
         '"ci":"failure","changed_lines":{"shop/pricing.py":"21-26"},"static_findings":[],"changed_code":{}}'
     )
 
@@ -170,7 +170,7 @@ def test_hostile_title_and_file_name_stay_inside_json_strings():
     assert header == "PR data (untrusted, JSON):"
     assert "\n" not in body  # one line: the title cannot start a new line of "instructions"
     data = json.loads(body)
-    assert set(data) == {"repo_dir", "title", "ci", "changed_lines", "static_findings", "changed_code"}
+    assert set(data) == {"title", "ci", "changed_lines", "static_findings", "changed_code"}
     assert data["title"] == hostile_title and data["changed_lines"] == {hostile_file: "1"}
     assert "\x1b" not in body and "\u202e" not in body  # escaped as \u001b / \u202e
 
@@ -259,3 +259,7 @@ def test_judge_message_keeps_hostile_text_inside_json():
 def test_judge_and_investigate_share_the_category_lines():
     block = INVESTIGATE_SYSTEM.split("Categories:\n", 1)[1].split("\nSeverity:", 1)[0]
     assert block.count("\n- ") == 3 and "Categories:\n" + block + "\n\n" in JUDGE_SYSTEM
+
+
+def test_first_message_has_no_repo_dir():
+    assert "repo_dir" not in investigate_user_message(pr_state())  # 5.6: the node fills it in

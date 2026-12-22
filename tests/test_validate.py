@@ -14,7 +14,6 @@ from reviewer.llm import LLMReply, ToolCall
 from reviewer.mcp_clients import MCPConnectionError
 from reviewer.nodes.validate import (
     CodeChecks,
-    Dropped,
     LLMCheck,
     check_findings,
     evidence_lines,
@@ -22,9 +21,10 @@ from reviewer.nodes.validate import (
     llm_check,
     parse_verdicts,
     remove_duplicates,
+    validate,
 )
 from reviewer.prompts import JUDGE_SYSTEM, JUDGE_TOOL
-from reviewer.state import Finding
+from reviewer.state import DroppedFinding, Finding
 
 FIXTURES = (Path(__file__).parent / "fixtures").resolve()
 SQL = """f"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\""""
@@ -257,7 +257,7 @@ def test_llm_duplicates_keep_the_most_severe():
     kept, dropped = remove_duplicates([low, high, far], static=[])
 
     assert kept == [high, far]
-    assert dropped == [Dropped(low, "duplicate of llm at a.py:11")]
+    assert dropped == [DroppedFinding(finding=low, reason="duplicate of llm at a.py:11")]
 
 
 # --- errors and logging ---------------------------------------------------------------------------------------
@@ -340,7 +340,8 @@ async def test_one_call_judges_all_and_rejected_findings_are_dropped_with_the_re
     messages, tools = fake.sent[0]
     assert tools == [JUDGE_TOOL]
     assert messages[0] == {"role": "system", "content": JUDGE_SYSTEM}
-    assert result == LLMCheck(kept=[COMPUTE], dropped=[Dropped(weak, "LLM check: Speculative.")], reasons=["Real."])
+    assert result == LLMCheck(kept=[COMPUTE], dropped=[DroppedFinding(finding=weak, reason="LLM check: Speculative.")],
+                              reasons=["Real."])
 
 
 @pytest.mark.anyio
@@ -390,7 +391,7 @@ async def test_findings_without_a_verdict_are_kept_with_a_warning(repo, reply, c
 async def test_the_first_verdict_for_an_id_wins(repo):
     result, _ = await judge(repo, [COMPUTE], verdicts((1, False, "first"), (1, True, "second")))
 
-    assert result.dropped == [Dropped(COMPUTE, "LLM check: first")]
+    assert result.dropped == [DroppedFinding(finding=COMPUTE, reason="LLM check: first")]
 
 
 def test_reasons_are_one_line_and_short():
@@ -417,3 +418,27 @@ async def test_judge_reasons_are_in_the_debug_log(repo, caplog):
     await judge(repo, [COMPUTE], verdicts((1, False, "Speculative.")))
 
     assert "LLM check 'app.py':15 keep=False reason='Speculative.'" in caplog.text
+
+
+# --- the graph node (5.6) -----------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_validate_node_combines_both_checks(pr1):
+    repeat = llm("shop/catalog.py", 55, SQL, category="security", severity="high")  # duplicate of B608
+    other = llm("shop/catalog.py", 56, ").fetchone()", category="error_handling")
+    weak = llm("shop/catalog.py", 57, "return Product(*row) if row else None", category="bug")
+    state = {**pr1, "static_findings": [B608], "candidate_findings": [repeat, other, weak]}
+    fake = FakeLLM(verdicts((1, True, "ok"), (2, False, "weak")))
+
+    async with Client(server.mcp) as client:
+        result = await validate(state, client, fake)
+
+    assert len(fake.sent) == 1 and len(sent_items(fake)) == 2  # only the two that passed the code checks
+    assert result == {
+        "final_findings": [B608, other],
+        "dropped_findings": [
+            DroppedFinding(finding=repeat, reason="duplicate of bandit B608 at shop/catalog.py:55"),
+            DroppedFinding(finding=weak, reason="LLM check: weak"),
+        ],
+    }

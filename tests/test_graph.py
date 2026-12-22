@@ -1,4 +1,4 @@
-"""4.5: the graph (fetch_pr -> checkout -> static_scan) and run_review, offline."""
+"""4.5/5.6: the graph (fetch_pr -> checkout -> static_scan -> investigate -> validate) and run_review, offline."""
 
 import asyncio
 import ctypes
@@ -18,7 +18,8 @@ from reviewer import graph as graph_module
 from reviewer import mcp_clients
 from reviewer.config import load_settings
 from reviewer.graph import ReviewContext, build_graph, run_review
-from reviewer.state import Finding, PRRef
+from reviewer.llm import LLMReply, ToolCall
+from reviewer.state import DroppedFinding, Finding, PRRef
 
 FIXTURES = (Path(__file__).parent / "fixtures").resolve()
 PR1 = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
@@ -42,9 +43,16 @@ class RecordedGitHub:
                                content=[SimpleNamespace(type="text", text=json.dumps(data))])
 
 
+LLM, ROUNDS = object(), 8  # the fake nodes only pass them on
+
+
+def context_for(github, analysis, workspace_dir, llm=LLM):
+    return ReviewContext(github=github, analysis=analysis, workspace_dir=workspace_dir, llm=llm, max_rounds=ROUNDS)
+
+
 @pytest.fixture
 def fake_nodes(monkeypatch):
-    """Replace the three node functions; record the order and what each received from the context."""
+    """Replace the five node functions; record the order and what each received from the context."""
     calls = []
 
     async def fetch_pr(state, github):
@@ -59,43 +67,89 @@ def fake_nodes(monkeypatch):
         calls.append(("static_scan", analysis, dict(state)))
         return {"static_findings": []}
 
+    async def investigate(state, analysis, llm, max_rounds):
+        calls.append(("investigate", (analysis, llm, max_rounds), dict(state)))
+        return {"candidate_findings": []}
+
+    async def validate(state, analysis, llm):
+        calls.append(("validate", (analysis, llm), dict(state)))
+        return {"final_findings": [], "dropped_findings": []}
+
     monkeypatch.setattr(graph_module, "fetch_pr", fetch_pr)
     monkeypatch.setattr(graph_module, "checkout", checkout)
     monkeypatch.setattr(graph_module, "static_scan", static_scan)
+    monkeypatch.setattr(graph_module, "investigate", investigate)
+    monkeypatch.setattr(graph_module, "validate", validate)
     return calls
 
 
 @pytest.mark.anyio
 async def test_nodes_run_in_order_with_their_context(fake_nodes, tmp_path):
     github, analysis = object(), object()
-    context = ReviewContext(github=github, analysis=analysis, workspace_dir=tmp_path)
+    context = context_for(github, analysis, tmp_path)
 
     final = await build_graph().ainvoke({"pr": PR1}, context=context)
 
     assert [(name, dep) for name, dep, _ in fake_nodes] == [
-        ("fetch_pr", github), ("checkout", tmp_path), ("static_scan", analysis)]
+        ("fetch_pr", github), ("checkout", tmp_path), ("static_scan", analysis),
+        ("investigate", (analysis, LLM, ROUNDS)), ("validate", (analysis, LLM))]
     assert fake_nodes[1][2]["changed_files"] == ["a.py"]  # checkout sees fetch_pr's update
     assert fake_nodes[2][2]["repo_dir"] == "r"  # static_scan sees checkout's update
+    assert fake_nodes[4][2]["candidate_findings"] == []  # validate sees investigate's update
     assert final == {"pr": PR1, "changed_files": ["a.py"], "changed_lines": {"a.py": [1]}, "repo_dir": "r",
-                     "static_findings": []}
+                     "static_findings": [], "candidate_findings": [], "final_findings": [], "dropped_findings": []}
+
+
+class ScriptedLLM:
+    """Replies from a script, like the real LLM's chat(); records the tools offered on each call."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.offered = []
+        self.tokens = 0
+
+    async def chat(self, messages, tools=None):
+        self.offered.append([t["function"]["name"] for t in tools])
+        return self.replies.pop(0)
+
+
+def tool_reply(name, arguments):
+    return LLMReply(content=None, tool_calls=(ToolCall(id="c1", name=name, arguments=arguments,
+                                                       raw_arguments=json.dumps(arguments)),))
+
+
+SQL = """f"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\""""
 
 
 @pytest.mark.anyio
-async def test_graph_finds_demo_pr1_bug_offline(monkeypatch):
-    """Real fetch_pr on recorded GitHub responses, real static_scan with the in-memory analysis server.
-    Only checkout is replaced: it points at PR #1's files in tests/fixtures/demo_pr1 (no network)."""
+async def test_full_graph_on_demo_pr1_offline(monkeypatch):
+    """Real fetch_pr on recorded GitHub responses, real static_scan, investigate and validate with the in-memory
+    analysis server and a scripted LLM. Only checkout is replaced: it points at PR #1's files in
+    tests/fixtures/demo_pr1 (no network). The LLM repeats B608 (as Groq did in 5.3) and reports one weak finding;
+    validate drops the repeat as a duplicate, and the judge rejects the weak one."""
     monkeypatch.setenv("WORKSPACE_DIR", str(FIXTURES))
     monkeypatch.setattr(graph_module, "checkout", lambda state, workspace_dir: {"repo_dir": "demo_pr1"})
+    repeat = {"file": "shop/catalog.py", "line": 55, "category": "security", "severity": "high",
+              "message": "SQL injection.", "evidence": SQL}
+    weak = {"file": "shop/catalog.py", "line": 57, "category": "bug", "severity": "low",
+            "message": "row may be a tuple.", "evidence": "return Product(*row) if row else None"}
+    llm = ScriptedLLM(tool_reply("report_findings", {"findings": [repeat, weak]}),
+                      tool_reply("judge_findings", {"verdicts": [{"id": 1, "keep": False, "reason": "Fine."}]}))
 
     async with Client(server.mcp) as analysis:
-        context = ReviewContext(github=RecordedGitHub(), analysis=analysis, workspace_dir=FIXTURES)
+        context = context_for(RecordedGitHub(), analysis, FIXTURES, llm=llm)
         final = await build_graph().ainvoke({"pr": PR1}, context=context)
 
     assert final["pr_info"].head_sha.startswith("f9a83a2")
     assert final["changed_files"] == ["shop/catalog.py", "tests/test_catalog.py"]
-    assert [(f.file, f.line, f.category, f.source, f.rule_id) for f in final["static_findings"]] == [
-        ("shop/catalog.py", 55, "security", "bandit", "B608")]
-    assert all(isinstance(f, Finding) for f in final["static_findings"])
+    b608 = ("shop/catalog.py", 55, "security", "bandit", "B608")
+    assert [(f.file, f.line, f.category, f.source, f.rule_id) for f in final["static_findings"]] == [b608]
+    assert [(f.file, f.line, f.category, f.source, f.rule_id) for f in final["final_findings"]] == [b608]
+    assert all(isinstance(f, Finding) for f in final["final_findings"])
+    assert [(d.finding.line, d.reason) for d in final["dropped_findings"]] == [
+        (55, "duplicate of bandit B608 at shop/catalog.py:55"), (57, "LLM check: Fine.")]
+    assert all(isinstance(d, DroppedFinding) for d in final["dropped_findings"])
+    assert llm.offered == [["read_code", "find_callers", "find_tests_for", "report_findings"], ["judge_findings"]]
 
 
 @pytest.mark.anyio
@@ -114,10 +168,11 @@ async def test_run_review_creates_the_workspace_before_starting_servers(fake_nod
 
     monkeypatch.setattr(graph_module, "open_servers", fake_servers)
 
-    final = await run_review(settings, PR1)
+    final = await run_review(settings, PR1, LLM)
 
     assert started == [tmp_path / "ws" / "nested"]
-    assert [dep for _, dep, _ in fake_nodes] == ["gh", tmp_path / "ws" / "nested", "an"]
+    assert [dep for _, dep, _ in fake_nodes] == ["gh", tmp_path / "ws" / "nested", "an", ("an", LLM, 8),
+                                                 ("an", LLM)]
     assert final["repo_dir"] == "r"
 
 
@@ -131,11 +186,11 @@ async def test_no_python_files_stops_after_fetch_pr(fake_nodes, monkeypatch, tmp
         return {"changed_files": [], "changed_lines": {}}
 
     monkeypatch.setattr(graph_module, "fetch_pr", fetch_pr)
-    context = ReviewContext(github="gh", analysis="an", workspace_dir=tmp_path)
+    context = context_for("gh", "an", tmp_path)
 
     final = await build_graph().ainvoke({"pr": PR1}, context=context)
 
-    assert [name for name, _, _ in fake_nodes] == ["fetch_pr"]  # no checkout, no scan
+    assert [name for name, _, _ in fake_nodes] == ["fetch_pr"]  # no checkout, scan, investigate or validate
     assert final == {"pr": PR1, "changed_files": [], "changed_lines": {}}
 
 
@@ -173,7 +228,7 @@ async def test_cancelled_review_closes_both_servers(monkeypatch, tmp_path):
 
     monkeypatch.setattr(graph_module, "_fetch_pr", fetch_pr_that_waits)
 
-    task = asyncio.create_task(run_review(load_settings(env_file=None), PR1))
+    task = asyncio.create_task(run_review(load_settings(env_file=None), PR1, LLM))
     await asyncio.wait_for(started.wait(), timeout=60)
     assert len(pids) == 2 and pids[0] != pids[1] and all(is_running(pid) for pid in pids)
 
