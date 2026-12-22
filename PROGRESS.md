@@ -8,20 +8,23 @@
 - **Done:** Phase 4 (Sub-phases 4.1–4.6; latest: error handling)
 - **Done:** Sub-phase 5.1 (swappable LLM)
 - **Done:** Sub-phase 5.2 (investigate prompt, approved by you)
-- **Next:** Sub-phase 5.3 (node: investigate)
+- **Done:** Sub-phase 5.3 (node: investigate)
+- **Next:** Sub-phase 5.4 (validate: code checks)
 
 ## Open questions
-- **5.3: tool definitions + several rounds can hit Groq's 8K tokens/min (your note, 5.2).** Measured on Groq: the
-  system prompt + the first message = **about 458** prompt tokens, and with the `report_findings` tool **591**
-  (final approved prompt). The 6 analysis tool definitions add about **1,350** more (5,414 characters as LLM
-  tools). So round 1 is about **1,950**
-  tokens before any tool result, and every round re-sends everything plus the tool results so far. Two or three
-  rounds a minute can pass 8K. Ideas for 5.3: offer fewer tools, shorter descriptions for the LLM, small
-  `read_code` ranges, and trimming old tool results.
-- **5.3: `read_code` shows no line numbers.** `content` is plain lines, and only `start_line` says where they begin.
-  The prompt tells the model to count from `start_line`, but miscounting is a real risk for 5.4's "line is in the
-  diff" and "evidence matches the line (+-2)" checks. 5.3 could give the LLM numbered lines. That would mean a change
-  to our server or a wrapper, to be asked about then.
+- **ANSWERED in 5.3: tool definitions vs Groq's 8K tokens/min, and numbered lines for read_code** (see
+  Decisions 5.3). Measured per round in Sub-phase 5.3.
+- **5.4: de-duplicate LLM findings against static findings.** On PR #1 the model reported B608's line
+  (`shop/catalog.py:55`, security) again, even though the prompt says to skip the listed static findings. 5.4's
+  planned duplicate check (same file and line, against static findings) removes it.
+- **5.6: `repo_dir` in the first message is now unused (found in 5.3, not changed: it was not in the plan).** The
+  model no longer passes `repo_dir` (the node fills it in), so the key only costs a few tokens and could make the
+  model add it to tool arguments (harmless: extra keys are dropped). Proposal: remove it from
+  `investigate_user_message` when wiring 5.6, with your OK.
+- **5.6: the last round's "only report_findings" is not yet tested live on Gemini.** On that round the earlier
+  tool calls stay in the conversation while only `report_findings` is offered. No demo PR reached the last round
+  on Groq either (tested with the fake LLM only). Check on Gemini in 5.6; if it refuses, keep all tools on the
+  last round and rely on the "Last round" message.
 - **5.4 MUST accept a missing_test on a def line outside the diff.** The approved prompt says: *"For missing_test,
   use the line of the function's def, even if that line is not in the changed lines."* For a **new** function (like
   PR #3's `round_to_nickel`) the def is changed anyway. For a **changed** existing function, the def line is usually
@@ -98,10 +101,8 @@
   ("reviewer.state", "PRInfo"), ("reviewer.state", "Finding")])` restores the real types with no warning, passed
   as `InMemorySaver(serde=...)`. Safe today because langgraph is pinned.
   **Done in 4.1:** `CHECKPOINT_TYPES` in `state.py`, next to the models.
-- **5.3: how are MCP tools connected to the LLM? (must be decided in 5.3).** 3.5 gives us raw MCP sessions
-  (`reviewer/mcp_clients.py`: `Servers`, `call_tool`, `tool_names`), not LLM tools. 5.3 must choose between
-  turning `list_tools()` schemas into the chosen LLM's tool format ourselves, or a library (re-check
-  `langchain.mcp` then; see Decisions 3.5 for why `langchain-mcp-adapters` was rejected).
+- **ANSWERED in 5.3: how MCP tools are connected to the LLM** (see Decisions 5.3): short definitions written by
+  hand in the node, no library.
 - **4.2 / 5.x: a check run tells us only *that* CI failed, not *why*.** `get_check_runs` returns name, status,
   conclusion, times and a job link, but no failing test name or log (seen on PR #3). Reading logs would need
   the `actions` toolset (another tool, and log text is untrusted, D14). Decide in 4.2/5.x whether
@@ -543,6 +544,42 @@
   this includes design choices the plan did not mention, such as a new import between our packages (4.4's
   `analysis_server.schemas` import was only reported at the end; kept, approved after the fact).
 
+- **5.3, node investigate (plan approved):** `reviewer/nodes/investigate.py`,
+  `investigate(state, analysis, llm, max_rounds) -> {"candidate_findings": [...]}`. Not in the graph yet (5.6).
+  - **Changed code before round 1 (your answer A):** without the LLM, `get_changed_functions` + `read_code` give
+    the changed functions and the changed lines outside functions, as numbered lines, in the first message's
+    JSON (`"changed_code"`, inside the untrusted data, D14). At most **120 lines** in all (your cap); a part that
+    does not fit is listed in `"code_not_shown"` as `file:start-end name`. Overlapping parts are merged. A file
+    our tools cannot parse is listed by its changed lines.
+  - **How MCP tools reach the LLM:** short definitions written in the node (not the server's `list_tools()`
+    schemas, about 1,350 tokens). `repo_dir` is **not** a parameter: the node fills it in, so the model cannot
+    point a tool at another workspace folder; any extra keys the model sends are dropped. A test checks the
+    definitions against the server's real schemas. No library.
+  - **Tools offered:** `read_code(file, start_line, end_line)` (at most 80 lines; longer requests are cut, with a
+    note), `find_callers`, `find_tests_for`, `report_findings`. No scan/lint (static_scan ran them), no
+    `get_changed_functions` (done before round 1), no GitHub tools.
+  - **Tool results:** compact JSON (`ensure_ascii`): read_code -> `{"file","lines":"4-5 of 239","code"}`;
+    find_callers -> `file:line in caller`; find_tests_for -> `has_tests` + `file:line kind`; at most 20 items
+    (`"more": true` if cut) and at most 4,000 characters per result.
+  - **The loop:** one LLM call per round, at most `MAX_AGENT_ROUNDS`. `report_findings` ends it (other calls in
+    that reply are not run). Each other call becomes a `tool` message. Mistakes (unknown tool, bad JSON, wrong
+    argument types, a refused call such as a path outside the repo) go back to the model as `Error: ...`. A plain
+    text reply gets the nudge "Call a tool or report_findings." The last round offers only `report_findings`, with
+    "Last round: call report_findings now."; no report then -> a warning and no candidate findings.
+    `MCPConnectionError` and `LLMError` stop the review.
+  - **Not forced with `tool_choice`:** Groq accepts `required` or a named function, but Gemini's OpenAI page only
+    documents `"auto"` (docs checked 2026-12-23). Groq's tool-use page lists **no parallel tool calls** for
+    `gpt-oss-120b`; several calls in one reply are handled anyway.
+  - **Logging:** per round the token count and tool names, never code or arguments.
+  - **Prompt changes (your answer B):** the evidence rule is now *"copy one code line exactly, without its "N| "
+    prefix"*, and *"Code is shown as "N| code", where N is the line number."* replaces the "no line numbers" rule.
+    The prompt is now **1,370** characters (guard 1,400). `number_lines()` in `prompts.py` splits lines the way the
+    server does (`str.splitlines`), so the numbers match `read_code`'s.
+  - **Token counter (your answer C):** `LLM.tokens` adds `usage.prompt_tokens + completion_tokens` of each real
+    reply; cache hits add 0; a reply without `usage` adds 0.
+  - **Demo:** `python -m reviewer.nodes.investigate owner/repo N` runs steps 1-3 of the graph, then investigate,
+    and prints the candidate findings, LLM calls, cache hits and tokens. It checks `ALLOWED_REPOS` first.
+
 ## Known limitations
 - **Gemini's OpenAI layer is beta (5.1).** Google: *"Support for the OpenAI libraries is still in beta"*. The thought
   signature (above) is one example of a difference from plain OpenAI. Groq is the safer default.
@@ -605,6 +642,39 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 5.3: Node investigate (done)
+What works now:
+- **`reviewer/nodes/investigate.py`** (design under Decisions 5.3), `LLM.tokens` in `reviewer/llm.py`,
+  `number_lines()` and `"changed_code"` in `reviewer/prompts.py`.
+- **Live on Groq** (`openai/gpt-oss-120b`, 2026-12-23, `MAX_AGENT_ROUNDS=8`), all 3 planted bugs found:
+
+  | PR | changed_code | Rounds: tokens (tools called) | Calls | Tokens | Candidate finding |
+  |---|---|---|---|---|---|
+  | #1 | 13 lines | 1: 998 (read_code); 2: 1,827 (report) | 2 | 2,825 | `shop/catalog.py:55` security/high, f-string SQL |
+  | #2 | 27 lines | 1: 1,158 (read_code); 2: 2,033 (report) | 2 | 3,191 | `shop/orders.py:68` error_handling/medium, uncaught `json.loads` |
+  | #3 | 12 lines | 1: 1,326 (find_tests_for); 2: 1,016 (read_code); 3: 2,318 (report) | 3 | 4,660 | `shop/pricing.py:24` missing_test/medium, `round_to_nickel` |
+
+  Tokens are prompt + completion per round (completion includes the model's reasoning, so a round can cost less
+  than the one before it, as in PR #3 round 2). Evidence lines are exact copies without the `N| ` prefix.
+  PR #1's finding repeats the static B608 (5.4 removes it). Severities differ from `labels.yaml` for #3
+  (medium vs low); judging that is 5.5/7.x. PR #3's `add_tax` "also acceptable" bug was not reported.
+- **The cache works live:** re-running PR #1 gave 0 calls, 2 cache hits, 0 tokens.
+- **Your question: is there room for a cap above 120 lines?** **No, keep 120.** The demo PRs used 12-27 lines,
+  so the cap never applied. But one PR already used up to **4,660 tokens within about 2 seconds** (more than half
+  of Groq's 8,000 per minute). 120 lines are about 4,800 characters, roughly 1,200 tokens, and they are re-sent in
+  every round: a 3-round PR with a full cap would add about 3,600 tokens, about 8,300 in all, over the limit in
+  one minute. (A 429 is retried with waits, at most 2 retries, 30 s each.)
+- **Tests:** `tests/test_investigate.py` (24, the real analysis server in memory with a scripted fake LLM): the
+  definitions match the server schemas without `repo_dir`; PR #1's changed function is read with correct numbers;
+  the 120-line budget; an unparsable file; code inside the JSON; a report ends the loop; tool results go back and
+  `repo_dir` from the model is ignored; 80-line cut; 20-item lists; 6 kinds of mistakes go back as `Error:`;
+  4,000-character cut; the text nudge; the round cap with a report-only last round; one round; logging without
+  code; a lost server stops the review. Plus 2 tests for `LLM.tokens` and 4 for numbered code / `changed_code`.
+  **754 passed** in the full suite; ruff and bandit clean.
+- **Break-checks** (each made at least one test fail, then restored): no line budget; numbers off by one; the
+  model's arguments passed through (incl. `repo_dir`); last round keeps all tools; no read cap; no ASCII escaping.
+- **Groq requests used on 2026-12-23:** about 19 of 100 (7 in 5.3). Gemini was not used (5.6 runs both).
 
 ## Sub-phase 5.2: Investigate prompt (done)
 What works now:
@@ -1619,10 +1689,7 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 5.3: node `investigate`, a tool-calling loop using the Code Analysis tools (plus GitHub tools only if
-  needed), capped by `MAX_AGENT_ROUNDS`, returning structured candidate findings through `report_findings`. Done
-  when it runs on the 3 demo PRs and returns candidate findings with evidence. Decide there (see Open questions):
-  - how MCP tools reach the LLM (3.5);
-  - which tools are offered, and shorter descriptions for the LLM (about 1,350 tokens today);
-  - numbered lines for `read_code`;
-  - staying under Groq's 8K tokens/min and 100 requests/day, with as few calls and tokens per PR as possible.
+- Sub-phase 5.4: validate, code checks (no LLM): the file exists, the line is in the diff (except a missing_test on
+  the def line of a changed function), the evidence matches the line (+-2 lines), and duplicates are removed,
+  including against static findings (PR #1's repeated B608). Done when tests show fake or wrong-line findings are
+  removed.

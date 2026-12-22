@@ -118,6 +118,7 @@ class LLM:
     transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False)  # tests pass a MockTransport
     calls: int = 0  # real API calls (5.6 shows this)
     cache_hits: int = 0
+    tokens: int = 0  # prompt + completion tokens of real replies, from `usage` (5.3); cache hits add nothing
     rate_limits: dict[str, str] = field(default_factory=dict)  # x-ratelimit-limit-* of the last response
 
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> LLMReply:
@@ -161,7 +162,9 @@ class LLM:
                 if response.status_code in RETRY_STATUSES and not last_try:
                     await self._wait(response, attempt, f"HTTP {response.status_code}")
                     continue
-                return self._message_from(response)
+                message = self._message_from(response)
+                self.tokens += _used_tokens(response)
+                return message
         raise AssertionError("unreachable")  # the loop always returns or raises
 
     async def _wait(self, response: httpx.Response | None, attempt: int, reason: str) -> None:
@@ -215,6 +218,15 @@ class LLM:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(reply.to_message(), file, ensure_ascii=False)
         os.replace(tmp, self.cache_dir / f"{key}.json")  # never a half-written file under the real name
+
+
+def _used_tokens(response: httpx.Response) -> int:
+    """prompt_tokens + completion_tokens from the reply's `usage` (OpenAI format); 0 if a provider leaves it out."""
+    try:
+        usage = response.json()["usage"]
+        return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+    except (ValueError, LookupError, TypeError, AttributeError):
+        return 0
 
 
 def _retry_wait(response: httpx.Response | None, attempt: int) -> float:

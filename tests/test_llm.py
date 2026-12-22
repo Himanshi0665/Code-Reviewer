@@ -500,3 +500,36 @@ def test_default_cache_folder_is_resolved_from_the_current_folder(tmp_path):
     llm = create_llm(load_settings(env_file=None))
 
     assert llm.cache_dir == tmp_path / ".llm_cache"
+
+
+# --- token counter (5.3) ----------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_tokens_add_up_from_usage_and_cache_hits_add_nothing(tmp_path):
+    def with_usage(prompt, completion):
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "x"}}],
+                                         "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                                                   "total_tokens": prompt + completion}})
+
+    server = Server(with_usage(100, 20), with_usage(300, 5))
+    llm = make(server, cache_dir=tmp_path / "cache")  # LLM_CACHE defaults to true
+
+    await llm.chat(HELLO)
+    await llm.chat(HELLO)  # cache hit
+    await llm.chat([{"role": "user", "content": "other"}])
+
+    assert (llm.calls, llm.cache_hits, llm.tokens) == (2, 1, 425)
+
+
+@pytest.mark.anyio
+async def test_missing_or_odd_usage_counts_zero():
+    server = Server(answer({"role": "assistant", "content": "x"}),
+                    httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "x"}}],
+                                              "usage": "n/a"}))
+    llm = make(server)
+
+    await llm.chat(HELLO)
+    await llm.chat(HELLO)
+
+    assert llm.tokens == 0

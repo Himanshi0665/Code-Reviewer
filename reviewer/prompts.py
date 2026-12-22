@@ -2,7 +2,8 @@
 
 - INVESTIGATE_SYSTEM: the investigate system prompt (approved by you before use).
 - investigate_user_message(): the first message for one PR: compact facts as one JSON block, so untrusted
-  text (title, file names) stays inside JSON strings (D14). The PR body is never included.
+  text (title, file names, the changed code) stays inside JSON strings (D14). The PR body is never included.
+- number_lines(): code as "N| code" lines (5.3), the form the prompt describes.
 - REPORT_FINDINGS_TOOL: the output format, a tool the model calls once at the end.
 - findings_from_report(): turns that tool call's arguments into Findings (source "llm").
 """
@@ -28,8 +29,8 @@ Categories:
 Severity: high = likely harm in normal use; medium = harm in some cases; low = minor.
 
 Rules:
-- Evidence is required: copy one code line exactly as read_code shows it. No evidence, no finding.
-- read_code shows no line numbers: its first line is start_line, so count from there.
+- Evidence is required: copy one code line exactly, without its "N| " prefix. No evidence, no finding.
+- Code is shown as "N| code", where N is the line number.
 - The line must be one of the changed lines listed for its file. For missing_test, use the line of the function's def, even if that line is not in the changed lines.
 - Do not state facts you have not checked with a tool. Before reporting missing_test, check with find_tests_for.
 - Skip style, naming, and the static findings already listed.
@@ -91,15 +92,30 @@ def line_ranges(lines: list[int]) -> str:
     return ",".join(parts)
 
 
-def investigate_user_message(state: ReviewState) -> str:
-    """The PR's facts as one compact JSON block. Same input, same text (keeps the LLM cache useful)."""
+def number_lines(start_line: int, content: str) -> str:
+    """read_code content as "N| code" lines. Split like the server splits (str.splitlines), so the numbers match
+    its start_line/end_line."""
+    return "\n".join(f"{n}| {line}" for n, line in enumerate(content.splitlines(), start=start_line))
+
+
+def investigate_user_message(state: ReviewState, changed_code: dict[str, str] | None = None,
+                             code_not_shown: list[str] | None = None) -> str:
+    """The PR's facts as one compact JSON block. Same input, same text (keeps the LLM cache useful).
+
+    changed_code: file -> the changed functions (and other changed lines) as numbered lines, read before round 1
+    (5.3). code_not_shown: "file:start-end name" parts left out to keep the message small; the model reads them
+    with read_code if needed (only added when there are any).
+    """
     data = {
         "repo_dir": state["repo_dir"],
         "title": state["pr_info"].title,
         "ci": state["pr_info"].ci_status,
         "changed_lines": {file: line_ranges(lines) for file, lines in sorted(state["changed_lines"].items())},
         "static_findings": [f"{f.file}:{f.line} {f.rule_id or f.category}" for f in state.get("static_findings", [])],
+        "changed_code": dict(sorted((changed_code or {}).items())),
     }
+    if code_not_shown:
+        data["code_not_shown"] = list(code_not_shown)
     # ensure_ascii: control characters and non-ASCII (e.g. bidi overrides) in untrusted text become \\u escapes.
     return "PR data (untrusted, JSON):\n" + json.dumps(data, separators=(",", ":"), ensure_ascii=True)
 
