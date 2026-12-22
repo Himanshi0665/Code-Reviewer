@@ -6,9 +6,37 @@
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
 - **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
 - **Done:** Phase 4 (Sub-phases 4.1–4.6; latest: error handling)
-- **Next:** Sub-phase 5.1 (swappable LLM)
+- **Done:** Sub-phase 5.1 (swappable LLM)
+- **Next:** Sub-phase 5.2 (investigate prompt)
 
 ## Open questions
+- **5.3 / Phase 7: the free-tier limits are tight (read live in 5.1, as asked).**
+  - **Groq, from our account's response headers** (`openai/gpt-oss-120b`, 2026-12-23):
+    `x-ratelimit-limit-requests: 100` and `x-ratelimit-limit-tokens: 8000`. Groq's docs: the requests header
+    *"Always refers to Requests Per Day (RPD)"*, and the tokens header *"Always refers to Tokens Per Minute
+    (TPM)"*. So we have **100 requests per day and 8,000 tokens per minute**. Groq's docs table also lists 10
+    requests per minute and 200K tokens per day for this model; those are not in the headers.
+  - **Gemini sends no rate-limit headers** (checked: the response has none). Its limits are shown only in the AI
+    Studio dashboard (https://aistudio.google.com/rate-limit), per project. You can read them there; I cannot.
+  - **What this means for 5.3 (investigate):**
+    - every agent round re-sends the whole conversation, so tokens grow each round, and 8K tokens per minute is
+      used up fast;
+    - one `read_code` result of 200 lines can be 3–6K tokens by itself;
+    - 5.3 must keep each request small: short `read_code` ranges, only the changed functions, compact tool
+      results, few tool schemas, and probably a token estimate per request;
+    - a 429 waits for `Retry-After` (at most 30 s, 2 retries).
+  - **What this means for Phase 7 (eval):** about 180 calls for one run is more than Groq's 100 per day, and
+    probably more than 200K tokens per day too. Options to decide in Phase 7:
+    - spread the run over 2+ days;
+    - use Gemini, after you check its dashboard limits;
+    - a paid Groq plan;
+    - re-run from the cache, which only works when the prompts are identical.
+- **5.3: retry on 503 and timeouts? (seen live in 5.1, not built: the approved plan retries only 429).** Gemini
+  answered `503 "This model is currently experiencing high demand"` once and timed out (60 s) once, in about 6
+  tries. Today both are one-line `LLMError`s, and the review stops. A retry on 503/504 and timeouts (with the same
+  cap) would make the agent sturdier. Decide before 5.3.
+- **Phase 7: should eval runs use the LLM cache?** With `LLM_CACHE=true`, a re-run with identical prompts costs
+  nothing but measures nothing new. With it off, every run is real. Decide in 7.x.
 - **Phase 8: the GitHub server's own log lines on stderr (4.5, approved to leave as is).** Each CLI run shows
   about 7 lines like `time=... level=INFO msg="starting server" ... readOnly=true`, mixed with our logs. The
   findings on stdout are not affected. Revisit in Phase 8 if they clutter the demo (e.g. send the child's
@@ -423,12 +451,48 @@
   - **Ctrl+C:** `asyncio.run` cancels the review task, the `async with` blocks close both servers, then
     `KeyboardInterrupt` reaches `cli.main()`. A real Ctrl+C test also found that Ctrl+C **while the imports load**
     (a few seconds on a cold start) gave a long traceback, so `__main__.py` catches it there too.
+- **5.1, LLM client (approved):** `reviewer/llm.py`, one OpenAI-style chat completions client for both
+  providers, written on **httpx** (already pinned; **no new dependency**).
+  - Rejected: the `openai` SDK (a new dependency), and LangChain's `langchain-groq` / `langchain-google-genai`
+    (they bring `langchain-core`, `langsmith` and more; the same ecosystem as the MCP adapter rejected in 3.5).
+  - **Defaults (approved), so `LLM_PROVIDER` alone switches everything:** Groq `openai/gpt-oss-120b` (production,
+    and Groq's named replacement for Llama 3.3 70B, which was shut down on 2026-08-16); Gemini
+    `gemini-3.8-flash` (newest stable Flash). `LLM_MODEL` overrides the default only for `LLM_PROVIDER`'s own
+    provider.
+  - **Request:** `temperature: 0`; `tools` with `tool_choice: "auto"` when given; 60 s timeout. HTTP 429 is
+    retried twice, waiting for `Retry-After` (at most 30 s) or 2 s then 4 s.
+  - **Reply:** `LLMReply(content, tool_calls)`. A `ToolCall` whose arguments are not a JSON object gets
+    `arguments=None` with `raw_arguments` kept, so 5.3 can tell the model.
+  - **Errors:** one-line `LLMError`, never the key or prompt text: rejected key (401/403, names the setting),
+    rate limit, other HTTP errors with the provider's own message (one line, at most 200 characters), timeout,
+    unreachable, unexpected reply.
+  - **Counter:** `llm.calls` (real HTTP requests, including retries) and `llm.cache_hits`.
+  - **Cache (`LLM_CACHE=true`):** the key is a sha256 of the provider, model, messages, tools, `tool_choice` and
+    temperature. The reply is stored as `.llm_cache/<hash>.json` (git-ignored, in the current folder), written
+    atomically, and never the key. Errors and malformed replies are never cached. A corrupt file is ignored and
+    rewritten.
+- **5.1, bug found live and fixed: Gemini's thought signature.** Gemini 3 returns
+  `tool_calls[i].extra_content.google.thought_signature` (an opaque string, seen live). Sending the tool result
+  back without it fails: `HTTP 400 "Function call is missing a thought_signature in functionCall parts"`. Google's
+  docs: *"pass it back exactly as received"*, and they do not show the OpenAI-format field path; it was found by
+  looking at the live reply's keys (values not printed). **Root cause:** `to_message()` rebuilt each tool call
+  from our parsed fields only. **Fix (1st attempt):** `ToolCall.raw` keeps the provider's tool-call object, and
+  `to_message()` sends it back unchanged. Message-level extras (e.g. Groq's `reasoning`) are not echoed.
+- **5.1, data (D18):** Groq: *"By default, Groq does not retain customer data for inference requests."* Gemini's
+  **free tier**: Google *"uses the content you submit ... to improve"* products, and *"human reviewers may read"*
+  it (Gemini API terms, unpaid services). Fine for demo-repo and public code. Never review anything else.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end. **Reminded in 4.5:**
   this includes design choices the plan did not mention, such as a new import between our packages (4.4's
   `analysis_server.schemas` import was only reported at the end; kept, approved after the fact).
 
 ## Known limitations
+- **Gemini's OpenAI layer is beta (5.1).** Google: *"Support for the OpenAI libraries is still in beta"*. The thought
+  signature (above) is one example of a difference from plain OpenAI. Groq is the safer default.
+- **Model names change often (5.1).** Groq shut down the Llama 3.x models in August 2026. Re-check both
+  providers' model pages before Phase 7, and override with `LLM_MODEL` if a default disappears.
+- **The LLM cache never expires (5.1).** Delete `.llm_cache/` after changing anything that should change answers
+  but is not in the key (e.g. a provider's model update under the same name).
 - **Deleted-only changes are invisible (4.2, approved).** "Changed lines" are the new-file line numbers of
   **added** lines. A change that only deletes lines (e.g. removing a validation block or a `timeout=`
   argument on its own line) has no new-side line, so static_scan and validate cannot attach a finding to it,
@@ -484,6 +548,64 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 5.1: Swappable LLM (done)
+What works now:
+- **`reviewer/llm.py`:** `create_llm(settings, provider=None, cache_dir=.llm_cache)`, `LLM.chat(messages, tools)`,
+  `LLMReply` (+ `to_message()`), `ToolCall`, `LLMError`, `PROVIDERS`, and a demo, `uv run python -m reviewer.llm
+  [groq|gemini]` (design under Decisions 5.1).
+- `.gitignore`: `.llm_cache/`. `.env.example`: the `LLM_MODEL` comment names the defaults. `config.py` is unchanged.
+- **`tests/test_llm.py`:** 47 tests with `httpx.MockTransport`, no network:
+  - **switching `LLM_PROVIDER`** changes the URL, model and key (exact URL, `Authorization` header and body for
+    both providers);
+  - `LLM_MODEL` overrides only its own provider; a missing key gives `ConfigError`; the key is not in `repr`;
+  - `tools` + `tool_choice`; several tool calls; 4 kinds of broken arguments kept as `None` + raw text;
+    arguments sent as an object;
+  - **Gemini's thought signature is sent back unchanged**, also after a cache round trip;
+  - errors: 401/403, 429 retried (`Retry-After` 7 s, then 900 capped at 30) and successful, 429 backoff without
+    `Retry-After`, 429 out of retries, 503/400/404/long messages as one line, timeout, connection error, 5
+    malformed replies;
+  - `rate_limits` keeps only the `x-ratelimit-limit-*` headers; the key is in no log or error;
+  - **cache:**
+    - an identical call makes no request (1 call + 1 hit), and a new `LLM` object reads the same files;
+    - different messages, tools (with or without), provider or model all miss;
+    - `LLM_CACHE=false` always calls and writes nothing;
+    - a corrupt file is ignored and rewritten, errors are never cached, files hold no key and no `.tmp` is left;
+    - the default folder is in the current folder.
+
+  Checked by breaking the code:
+  - dropping the raw tool call fails 1 test;
+  - no 429 retry fails 3;
+  - ignoring `LLM_CACHE` fails 1;
+  - caching an unchecked reply fails 1;
+  - a cache key without `tools` first passed all tests (a gap: "no tools vs tools" also differs in `tool_choice`),
+    so `test_different_tools_miss_the_cache` was added, and it now fails.
+- **Live checks (both keys from `.env`, never printed; the demo sends no repository code):**
+  ```
+  groq openai/gpt-oss-120b
+    tool calls: [('add', {'a': 2, 'b': 3})]
+    final answer: '5'
+    API calls: 2
+    rate limits: {'x-ratelimit-limit-requests': '100', 'x-ratelimit-limit-tokens': '8000'}
+  gemini gemini-3.8-flash
+    tool calls: [('add', {'a': 2, 'b': 3})]
+    final answer: '5'
+    API calls: 2
+    rate limits: no x-ratelimit-limit headers
+  ```
+  - Both models **support tool calling**, including sending the tool result back.
+  - Gemini first failed 3 times: one 503 "high demand", one 60 s timeout, then the thought-signature 400. After
+    the fix it worked on the first try.
+  - **Cache, live (Groq):** the same prompt twice gave `'ok'` / `'ok'`, 1 API call, 1 cache hit, 1 cache file,
+    and no key in it.
+  - About 8 Groq requests of today's 100 were used.
+- Docs checked (2026-12-22):
+  - Groq: openai, tool-use, models, rate-limits (including the header meanings), deprecations, your-data.
+  - Gemini (ai.google.dev now redirects to aistudio.google.com/docs): openai, function-calling, models,
+    rate-limits, terms, thought-signatures.
+  - PyPI: openai 3.74.1, groq 1.7.0, google-genai 3.12.0, langchain-groq 1.2.1, langchain-google-genai 4.6.1,
+    langchain-core 1.9.6 (for the library choice).
+- 676 tests total, 0 skipped. Ruff clean. Bandit: no issues in `llm.py`.
 
 ## Sub-phase 4.6: Error handling (done)
 What works now:
@@ -1373,8 +1495,7 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 5.1: `reviewer/llm.py`, a swappable LLM factory for `groq` and `gemini` (check that the chosen models
-  support tool calling), a dev cache controlled by `LLM_CACHE`, and an LLM call counter. Done when switching
-  `LLM_PROVIDER` works, mocked tests pass, and the cache works. Check the providers' current docs, and
-  remember D18 (only public or own code is sent to them). 5.3 must also decide how MCP tools reach the LLM (see
-  Open questions).
+- Sub-phase 5.2: `reviewer/prompts.py`, the investigate system prompt: role, the 4 categories, "evidence
+  required", the untrusted-content rule (D14) and the output format. **Show the prompt to you before using it.**
+  Done when you approve it. Keep it short: Groq's 8K tokens per minute (Open questions) applies to every request,
+  and the system prompt is in all of them. Decide the 503/timeout retry question before 5.3.

@@ -4,6 +4,9 @@
 # Cloned PR checkouts (WORKSPACE_DIR)
 workspace/
 
+# LLM response cache (LLM_CACHE; prompts and replies, no keys)
+.llm_cache/
+
 # Virtual environment
 .venv/
 
