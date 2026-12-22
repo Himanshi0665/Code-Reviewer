@@ -93,10 +93,34 @@ async def _connect(stack: AsyncExitStack, name: str, params: StdioServerParamete
         raise _startup_failed(name, group) from None
 
 
+def _leaves(error: BaseException) -> list[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for sub in error.exceptions for leaf in _leaves(sub)]
+    return [error]
+
+
+@asynccontextmanager
+async def _unwrap_single_error() -> AsyncIterator[None]:
+    """Re-raise a lone error from the sessions' task groups as itself.
+
+    Found in 4.2: over real stdio, an error raised while a session is open (our MCPToolError in a
+    node, or the second server failing to start) reaches the caller wrapped in (nested)
+    ExceptionGroups by the session's task group. One error is re-raised as itself; several stay
+    grouped, so nothing is lost.
+    """
+    try:
+        yield
+    except BaseExceptionGroup as group:
+        leaves = _leaves(group)
+        if len(leaves) != 1:
+            raise
+        raise leaves[0] from None
+
+
 @asynccontextmanager
 async def open_analysis_server(workspace_dir: Path) -> AsyncIterator[Client]:
     """One session with the Code Analysis server, open for the whole `async with` block."""
-    async with AsyncExitStack() as stack:
+    async with _unwrap_single_error(), AsyncExitStack() as stack:
         yield await _connect(stack, "code-analysis", analysis_server_params(workspace_dir))
 
 
@@ -108,7 +132,7 @@ async def open_servers(settings: Settings, workspace_dir: Path | None = None) ->
     """
     github_params = github_server_params(settings)  # config errors first, before starting anything
     workspace = workspace_dir if workspace_dir is not None else settings.workspace_dir
-    async with AsyncExitStack() as stack:
+    async with _unwrap_single_error(), AsyncExitStack() as stack:
         github = await _connect(stack, "github", github_params)
         analysis = await _connect(stack, "code-analysis", analysis_server_params(workspace))
         yield Servers(github=github, analysis=analysis)

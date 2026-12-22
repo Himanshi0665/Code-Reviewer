@@ -1,0 +1,73 @@
+{
+  "get": {
+    "additions": 27,
+    "auto_merge": null,
+    "base": {
+      "ref": "main",
+      "repo": {
+        "full_name": "Himanshi0665/demo-repo"
+      },
+      "sha": "99d120b6a45602ec437013168380e11f69ce098d"
+    },
+    "changed_files": 2,
+    "commits": 1,
+    "created_at": "2026-12-22T16:29:02Z",
+    "deletions": 1,
+    "draft": false,
+    "head": {
+      "ref": "orders-import-folder",
+      "repo": {
+        "full_name": "Himanshi0665/demo-repo"
+      },
+      "sha": "33b14c55a640901e78336c8b2834f0f495b57ccf"
+    },
+    "html_url": "https://github.com/Himanshi0665/demo-repo/pull/2",
+    "mergeable_state": "clean",
+    "merged": false,
+    "number": 2,
+    "state": "open",
+    "title": "Import all orders from a folder",
+    "updated_at": "2026-12-22T16:29:02Z",
+    "user": {
+      "avatar_url": "https://avatars.githubusercontent.com/u/213033285?v=4",
+      "id": 213033285,
+      "login": "Himanshi0665",
+      "profile_url": "https://github.com/Himanshi0665"
+    }
+  },
+  "get_check_runs": {
+    "check_runs": [
+      {
+        "completed_at": "2026-12-22T16:29:39Z",
+        "conclusion": "success",
+        "details_url": "https://github.com/Himanshi0665/demo-repo/actions/runs/51109906530/job/157827197799",
+        "html_url": "https://github.com/Himanshi0665/demo-repo/actions/runs/51109906530/job/157827197799",
+        "id": 157827197799,
+        "name": "pytest",
+        "started_at": "2026-12-22T16:29:26Z",
+        "status": "completed"
+      }
+    ],
+    "total_count": 1
+  },
+  "get_diff": {
+    "diff": "diff --git a/shop/orders.py b/shop/orders.py\nindex 8831f24..f6a4bf6 100644\n--- a/shop/orders.py\n+++ b/shop/orders.py\n@@ -59,3 +59,13 @@ def load_order(path: Path) -> Order:\n         return Order(order_id=data[\"order_id\"], lines=lines)\n     except (OSError, ValueError, KeyError, TypeError) as exc:\n         raise OrderFileError(f\"Could not load order from {path.name!r}\") from exc\n+\n+\n+def import_orders(folder: Path) -> list[Order]:\n+    \"\"\"Load every order file (*.json) in a folder, sorted by file name.\"\"\"\n+    orders = []\n+    for path in sorted(folder.glob(\"*.json\")):\n+        data = json.loads(path.read_text(encoding=\"utf-8\"))\n+        lines = [OrderLine(**line) for line in data[\"lines\"]]\n+        orders.append(Order(order_id=data[\"order_id\"], lines=lines))\n+    return orders\ndiff --git a/tests/test_orders.py b/tests/test_orders.py\nindex 91f46af..0004007 100644\n--- a/tests/test_orders.py\n+++ b/tests/test_orders.py\n@@ -1,6 +1,16 @@\n import pytest\n \n-from shop.orders import Order, OrderFileError, OrderLine, add_line, load_order, order_subtotal, order_total, save_order\n+from shop.orders import (\n+    Order,\n+    OrderFileError,\n+    OrderLine,\n+    add_line,\n+    import_orders,\n+    load_order,\n+    order_subtotal,\n+    order_total,\n+    save_order,\n+)\n \n \n @pytest.fixture\n@@ -30,6 +40,12 @@ def test_save_and_load_round_trip(order, tmp_path):\n     assert load_order(path) == order\n \n \n+def test_import_orders(order, tmp_path):\n+    save_order(order, tmp_path / \"a.json\")\n+    save_order(Order(\"ord-2\", [OrderLine(\"B2\", 1, 999)]), tmp_path / \"b.json\")\n+    assert [o.order_id for o in import_orders(tmp_path)] == [\"ord-1\", \"ord-2\"]\n+\n+\n def test_load_missing_file(tmp_path):\n     with pytest.raises(OrderFileError):\n         load_order(tmp_path / \"missing.json\")\n"
+  },
+  "get_files": [
+    {
+      "additions": 10,
+      "changes": 10,
+      "filename": "shop/orders.py",
+      "patch": "@@ -59,3 +59,13 @@ def load_order(path: Path) -> Order:\n         return Order(order_id=data[\"order_id\"], lines=lines)\n     except (OSError, ValueError, KeyError, TypeError) as exc:\n         raise OrderFileError(f\"Could not load order from {path.name!r}\") from exc\n+\n+\n+def import_orders(folder: Path) -> list[Order]:\n+    \"\"\"Load every order file (*.json) in a folder, sorted by file name.\"\"\"\n+    orders = []\n+    for path in sorted(folder.glob(\"*.json\")):\n+        data = json.loads(path.read_text(encoding=\"utf-8\"))\n+        lines = [OrderLine(**line) for line in data[\"lines\"]]\n+        orders.append(Order(order_id=data[\"order_id\"], lines=lines))\n+    return orders",
+      "status": "modified"
+    },
+    {
+      "additions": 17,
+      "changes": 18,
+      "deletions": 1,
+      "filename": "tests/test_orders.py",
+      "patch": "@@ -1,6 +1,16 @@\n import pytest\n \n-from shop.orders import Order, OrderFileError, OrderLine, add_line, load_order, order_subtotal, order_total, save_order\n+from shop.orders import (\n+    Order,\n+    OrderFileError,\n+    OrderLine,\n+    add_line,\n+    import_orders,\n+    load_order,\n+    order_subtotal,\n+    order_total,\n+    save_order,\n+)\n \n \n @pytest.fixture\n@@ -30,6 +40,12 @@ def test_save_and_load_round_trip(order, tmp_path):\n     assert load_order(path) == order\n \n \n+def test_import_orders(order, tmp_path):\n+    save_order(order, tmp_path / \"a.json\")\n+    save_order(Order(\"ord-2\", [OrderLine(\"B2\", 1, 999)]), tmp_path / \"b.json\")\n+    assert [o.order_id for o in import_orders(tmp_path)] == [\"ord-1\", \"ord-2\"]\n+\n+\n def test_load_missing_file(tmp_path):\n     with pytest.raises(OrderFileError):\n         load_order(tmp_path / \"missing.json\")",
+      "status": "modified"
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "get": {
+    "additions": 13,
+    "auto_merge": null,
+    "base": {
+      "ref": "main",
+      "repo": {
+        "full_name": "Himanshi0665/demo-repo"
+      },
+      "sha": "99d120b6a45602ec437013168380e11f69ce098d"
+    },
+    "changed_files": 2,
+    "commits": 1,
+    "created_at": "2026-12-22T16:28:40Z",
+    "deletions": 1,
+    "draft": false,
+    "head": {
+      "ref": "catalog-find-by-name",
+      "repo": {
+        "full_name": "Himanshi0665/demo-repo"
+      },
+      "sha": "f9a83a2c88ab287eb1cb8a0e48f07b75d182da23"
+    },
+    "html_url": "https://github.com/Himanshi0665/demo-repo/pull/1",
+    "mergeable_state": "clean",
+    "merged": false,
+    "number": 1,
+    "state": "open",
+    "title": "Add exact name lookup to the catalog",
+    "updated_at": "2026-12-22T16:28:40Z",
+    "user": {
+      "avatar_url": "https://avatars.githubusercontent.com/u/213033285?v=4",
+      "id": 213033285,
+      "login": "Himanshi0665",
+      "profile_url": "https://github.com/Himanshi0665"
+    }
+  },
+  "get_check_runs": {
+    "check_runs": [
+      {
+        "completed_at": "2026-12-22T16:29:00Z",
+        "conclusion": "success",
+        "details_url": "https://github.com/Himanshi0665/demo-repo/actions/runs/51109823288/job/157826903660",
+        "html_url": "https://github.com/Himanshi0665/demo-repo/actions/runs/51109823288/job/157826903660",
+        "id": 157826903660,
+        "name": "pytest",
+        "started_at": "2026-12-22T16:28:53Z",
+        "status": "completed"
+      }
+    ],
+    "total_count": 1
+  },
+  "get_diff": {
+    "diff": "diff --git a/shop/catalog.py b/shop/catalog.py\nindex 3fa602c..91e2f19 100644\n--- a/shop/catalog.py\n+++ b/shop/catalog.py\n@@ -49,6 +49,14 @@ def get_product(conn: sqlite3.Connection, sku: str) -> Product | None:\n     return Product(*row) if row else None\n \n \n+def find_by_name(conn: sqlite3.Connection, name: str) -> Product | None:\n+    \"\"\"Return the product with exactly this name, or None if there is none.\"\"\"\n+    row = conn.execute(\n+        f\"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\"\n+    ).fetchone()\n+    return Product(*row) if row else None\n+\n+\n def search_products(conn: sqlite3.Connection, text: str) -> list[Product]:\n     \"\"\"Return products whose name contains `text` (case-insensitive), sorted by name.\"\"\"\n     rows = conn.execute(\ndiff --git a/tests/test_catalog.py b/tests/test_catalog.py\nindex 11ecfa6..95d95b5 100644\n--- a/tests/test_catalog.py\n+++ b/tests/test_catalog.py\n@@ -1,6 +1,6 @@\n import pytest\n \n-from shop.catalog import Product, add_product, connect, get_product, reduce_stock, search_products\n+from shop.catalog import Product, add_product, connect, find_by_name, get_product, reduce_stock, search_products\n \n \n @pytest.fixture\n@@ -21,6 +21,10 @@ def test_get_missing_product(conn):\n     assert get_product(conn, \"ZZ\") is None\n \n \n+def test_find_by_name(conn):\n+    assert find_by_name(conn, \"Teapot\") == Product(\"C3\", \"Teapot\", 2499, 3)\n+\n+\n def test_add_product_rejects_negative_price(conn):\n     with pytest.raises(ValueError):\n         add_product(conn, Product(\"D4\", \"Spoon\", -1, 1))\n"
+  },
+  "get_files": [
+    {
+      "additions": 8,
+      "changes": 8,
+      "filename": "shop/catalog.py",
+      "patch": "@@ -49,6 +49,14 @@ def get_product(conn: sqlite3.Connection, sku: str) -> Product | None:\n     return Product(*row) if row else None\n \n \n+def find_by_name(conn: sqlite3.Connection, name: str) -> Product | None:\n+    \"\"\"Return the product with exactly this name, or None if there is none.\"\"\"\n+    row = conn.execute(\n+        f\"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\"\n+    ).fetchone()\n+    return Product(*row) if row else None\n+\n+\n def search_products(conn: sqlite3.Connection, text: str) -> list[Product]:\n     \"\"\"Return products whose name contains `text` (case-insensitive), sorted by name.\"\"\"\n     rows = conn.execute(",
+      "status": "modified"
+    },
+    {
+      "additions": 5,
+      "changes": 6,
+      "deletions": 1,
+      "filename": "tests/test_catalog.py",
+      "patch": "@@ -1,6 +1,6 @@\n import pytest\n \n-from shop.catalog import Product, add_product, connect, get_product, reduce_stock, search_products\n+from shop.catalog import Product, add_product, connect, find_by_name, get_product, reduce_stock, search_products\n \n \n @pytest.fixture\n@@ -21,6 +21,10 @@ def test_get_missing_product(conn):\n     assert get_product(conn, \"ZZ\") is None\n \n \n+def test_find_by_name(conn):\n+    assert find_by_name(conn, \"Teapot\") == Product(\"C3\", \"Teapot\", 2499, 3)\n+\n+\n def test_add_product_rejects_negative_price(conn):\n     with pytest.raises(ValueError):\n         add_product(conn, Product(\"D4\", \"Spoon\", -1, 1))",
+      "status": "modified"
+    }
+  ]
+}

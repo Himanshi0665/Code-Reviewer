@@ -1,0 +1,66 @@
+{
+  "get": {
+    "additions": 6,
+    "auto_merge": null,
+    "base": {
+      "ref": "main",
+      "repo": {
+        "full_name": "Himanshi0665/demo-repo"
+      },
+      "sha": "99d120b6a45602ec437013168380e11f69ce098d"
+    },
+    "changed_files": 1,
+    "commits": 1,
+    "created_at": "2026-12-22T16:29:36Z",
+    "deletions": 1,
+    "draft": false,
+    "head": {
+      "ref": "pricing-nickel-rounding",
+      "repo": {
+        "full_name": "Himanshi0665/demo-repo"
+      },
+      "sha": "95eec51bb70b89971e10ed9750ecab9554dffb2e"
+    },
+    "html_url": "https://github.com/Himanshi0665/demo-repo/pull/3",
+    "mergeable_state": "unstable",
+    "merged": false,
+    "number": 3,
+    "state": "open",
+    "title": "Round totals to 5 cents",
+    "updated_at": "2026-12-22T16:29:36Z",
+    "user": {
+      "avatar_url": "https://avatars.githubusercontent.com/u/213033285?v=4",
+      "id": 213033285,
+      "login": "Himanshi0665",
+      "profile_url": "https://github.com/Himanshi0665"
+    }
+  },
+  "get_check_runs": {
+    "check_runs": [
+      {
+        "completed_at": "2026-12-22T16:29:55Z",
+        "conclusion": "failure",
+        "details_url": "https://github.com/Himanshi0665/demo-repo/actions/runs/51110028489/job/157827635002",
+        "html_url": "https://github.com/Himanshi0665/demo-repo/actions/runs/51110028489/job/157827635002",
+        "id": 157827635002,
+        "name": "pytest",
+        "started_at": "2026-12-22T16:29:48Z",
+        "status": "completed"
+      }
+    ],
+    "total_count": 1
+  },
+  "get_diff": {
+    "diff": "diff --git a/shop/pricing.py b/shop/pricing.py\nindex 7d2f999..8a29cc7 100644\n--- a/shop/pricing.py\n+++ b/shop/pricing.py\n@@ -18,7 +18,12 @@ def add_tax(price_cents: int, rate_percent: int = TAX_RATE_PERCENT) -> int:\n         raise ValueError(\"price_cents must not be negative\")\n     if rate_percent < 0:\n         raise ValueError(\"rate_percent must not be negative\")\n-    return price_cents + round(price_cents * rate_percent / 100)\n+    return round_to_nickel(price_cents + round(price_cents * rate_percent / 100))\n+\n+\n+def round_to_nickel(cents: int) -> int:\n+    \"\"\"Round to the nearest multiple of 5 cents, as cash registers do.\"\"\"\n+    return (cents + 2) // 5 * 5\n \n \n def bulk_discount_percent(quantity: int) -> int:\n"
+  },
+  "get_files": [
+    {
+      "additions": 6,
+      "changes": 7,
+      "deletions": 1,
+      "filename": "shop/pricing.py",
+      "patch": "@@ -18,7 +18,12 @@ def add_tax(price_cents: int, rate_percent: int = TAX_RATE_PERCENT) -> int:\n         raise ValueError(\"price_cents must not be negative\")\n     if rate_percent < 0:\n         raise ValueError(\"rate_percent must not be negative\")\n-    return price_cents + round(price_cents * rate_percent / 100)\n+    return round_to_nickel(price_cents + round(price_cents * rate_percent / 100))\n+\n+\n+def round_to_nickel(cents: int) -> int:\n+    \"\"\"Round to the nearest multiple of 5 cents, as cash registers do.\"\"\"\n+    return (cents + 2) // 5 * 5\n \n \n def bulk_discount_percent(quantity: int) -> int:",
+      "status": "modified"
+    }
+  ]
+}

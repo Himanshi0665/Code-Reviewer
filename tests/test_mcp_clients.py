@@ -1,5 +1,6 @@
 """3.5: reviewer/mcp_clients.py. Offline: the GitHub server itself is checked by the demo, not here."""
 
+import asyncio
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,6 +158,47 @@ async def test_server_that_cannot_start_gives_clear_error(github_settings, monke
             pass
 
     assert "github_pat_TESTONLY" not in str(info.value)
+
+
+@pytest.mark.anyio
+async def test_tool_error_inside_a_real_stdio_session_is_not_wrapped():
+    # 4.2: over real stdio, the session's task group wrapped this in ExceptionGroups.
+    with pytest.raises(MCPToolError, match="File not found: 'nope.py'"):
+        async with open_analysis_server(FIXTURES) as client:
+            await call_tool(client, "read_code", {"repo_dir": "sample_project", "file": "nope.py"})
+
+
+@pytest.mark.anyio
+async def test_any_single_error_inside_open_servers_is_not_wrapped(github_settings, monkeypatch):
+    # A working server stands in for GitHub's (no binary or network needed).
+    monkeypatch.setattr(mcp_clients, "github_server_params", lambda s: analysis_server_params(FIXTURES))
+
+    with pytest.raises(ValueError, match="^boom$"):
+        async with open_servers(github_settings, workspace_dir=FIXTURES):
+            raise ValueError("boom")
+
+
+@pytest.mark.anyio
+async def test_second_server_failing_to_start_is_not_wrapped(github_settings, monkeypatch):
+    monkeypatch.setattr(mcp_clients, "github_server_params", lambda s: analysis_server_params(FIXTURES))
+    monkeypatch.setattr(mcp_clients, "analysis_server_params", lambda ws: mcp_clients.StdioServerParameters(
+        command=sys.executable, args=["-m", "analysis_server.server"], env={"WORKSPACE_DIR": "relative"}))
+
+    with pytest.raises(MCPConnectionError, match="^Could not start the code-analysis MCP server$"):
+        async with open_servers(github_settings, workspace_dir=FIXTURES):
+            pass
+
+
+def test_several_errors_stay_grouped():
+    group = ExceptionGroup("two", [ValueError("a"), KeyError("b")])
+
+    async def run():
+        async with mcp_clients._unwrap_single_error():
+            raise group
+
+    with pytest.raises(ExceptionGroup) as info:
+        asyncio.run(run())
+    assert info.value is group
 
 
 @pytest.mark.anyio

@@ -5,10 +5,16 @@
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
 - **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
-- **Done:** Sub-phase 4.1 (ReviewState and the shared Finding model)
-- **Next:** Sub-phase 4.2 (node: fetch_pr)
+- **Done:** Sub-phases 4.1–4.2 (ReviewState and Finding; fetch_pr node and diff parser)
+- **Next:** Sub-phase 4.3 (node: checkout)
 
 ## Open questions
+- **4.3: the default `WORKSPACE_DIR` (`./workspace`) does not exist yet.** The analysis server refuses to start
+  without an existing absolute folder (2.1). Seen in 4.2 when `open_servers()` used the default. checkout (4.3)
+  must create the workspace folder before the analysis server is started.
+- **4.5: how the GitHub client reaches the `fetch_pr` node.** In 4.2 it is a parameter
+  (`fetch_pr(state, github)`). 4.5 decides the LangGraph wiring (closure, or LangGraph's runtime context; check
+  the docs then).
 - **4.4: should `Finding` get an optional `rule_id` (e.g. `B608`, `E722`)?** Left out in 4.1 (approved), because
   Section 4.4's format has no such field. Decide in 4.4, where bandit and ruff issues become Findings. It
   would help 5.4's de-duplication and the 7.5 analysis, and `evals/labels.yaml` already writes
@@ -273,10 +279,39 @@
     `full_name`.
   - `PRInfo`: `title, author, head_sha` (40 lower-case hex), `base_ref, url` (https), `ci_status`
     (`success | failure | pending | none`). **No PR description (D14, approved).**
+- **4.2, Section 8 change (approved):** a new module **`reviewer/diff_parser.py`**, next to `reviewer/nodes/`
+  (Section 8 lists one file per node only). It is a pure function with its own heavy tests, used by
+  fetch_pr (and later by anything that needs diff line numbers).
+- **4.2, fetch_pr (approved):**
+  - Calls `pull_request_read` with `get`, `get_files` (paged, `perPage=100`, until a short page), `get_diff` and
+    `get_check_runs` (paged). **Never `get_status`** (3.3).
+  - `PRInfo` comes from `get`: title, `user.login`, `head.sha`, `base.ref`, `html_url`, plus the CI status.
+    **`body` is never read** (D14). `PRInfo` is built once, after the CI status is known, because
+    `model_copy(update=...)` would skip validation.
+  - Keeps `.py` files whose status is not `removed` (D13), sorted. `changed_lines` lists only those files; a
+    kept file with no added lines (pure rename) gets `[]`.
+  - `ci_status` from check runs: `none` (no runs); `failure` (any completed run with conclusion failure,
+    timed_out, cancelled, action_required, startup_failure or stale; this wins over pending); `pending` (any
+    run not completed); otherwise `success` (success, neutral, skipped).
+  - **Limits, each an error, not a partial result (approved):** 300 `.py` files, 30 pages of files (GitHub's
+    3000), 10 pages of check runs, 2,000,000 diff characters. An unexpected response shape gives
+    `FetchPRError("Unexpected <method> response for owner/repo#N")` with no response content. A GitHub tool
+    error (e.g. 404) is passed on as `MCPToolError` (clear messages come in 4.6).
+- **4.2, fix to 3.5's `mcp_clients.py` (approved, outside 4.2's own work):** over **real stdio**, any error raised
+  while a session is open reached the caller wrapped in (nested) `ExceptionGroup`s by the session's task
+  group. That covered our own `MCPToolError` inside a node, and the *second* server failing to start. 3.5's
+  tests missed it: they tested errors with the in-memory client, and only the *first* server failing. Fix:
+  `_unwrap_single_error()` around `open_servers()` / `open_analysis_server()` re-raises a group holding exactly
+  **one** error as itself. Several errors stay grouped, so nothing is lost.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
 ## Known limitations
+- **Deleted-only changes are invisible (4.2, approved).** "Changed lines" are the new-file line numbers of
+  **added** lines. A change that only deletes lines (e.g. removing a validation block or a `timeout=`
+  argument on its own line) has no new-side line, so static_scan and validate cannot attach a finding to it,
+  and an inline comment cannot be placed on it. **Note for 7.1: do not plant bugs that are pure deletions**,
+  because they cannot be matched to a new-side line. (Replacing a line is fine: it shows as `-` and `+`.)
 - **Check-then-open race (path safety):** a path is checked and then opened. In theory, a link
   could be swapped between the check and the open. This needs someone who can already write
   inside our workspace. Mitigation: `read_code` opens the checked real path, not the original string.
@@ -301,6 +336,56 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 4.2: Node fetch_pr (done)
+What works now:
+- **`reviewer/diff_parser.py`:** `changed_lines(diff) -> {path: [new-file line numbers of added lines]}`. It
+  follows hunk counts rather than guessing from the first characters, and raises `DiffParseError` on a
+  broken diff. Covered:
+  - several files and hunks, a hunk header without a count (`@@ -1 +1 @@`), `+N,0`
+  - a new file, a deleted file (left out), a deletion-only hunk (`[]`)
+  - a pure rename (`[]`, new path) and a rename with changes
+  - `\ No newline at end of file`
+  - **content lines starting with `+++` / `---`**
+  - CRLF, binary files, mode-only changes (also with spaces in the path)
+  - paths with spaces (git does not quote them) and quoted non-ASCII paths (`"b/caf\303\251.py"`)
+  - a context line whose space was stripped
+  - an empty diff
+- **Cross-checked against git itself:** for all 3 demo PRs, GitHub's diff (3 lines of context) and
+  `git diff -U0 main..<branch>` in `C:\dev\demo-repo` (git only, no PR code run, D15) give **identical**
+  changed lines. Every labeled line (55, 68, 24, 21) is among them.
+- **`reviewer/nodes/fetch_pr.py`:** `async def fetch_pr(state, github) -> {pr_info, changed_files, changed_lines}`
+  and `ci_status(check_runs)` (design under Decisions 4.2).
+- **`tests/fixtures/github/pr{1,2,3}.json`:** real responses recorded once from demo PRs #1–#3 (`get`,
+  `get_files`, `get_diff`, `get_check_runs`), **with `body` stripped**. Checked: **0 token-like strings**
+  (`github_pat_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `Bearer `) and 0 `body` keys. They hold public data from
+  your repo (your login, PR titles, URLs).
+- **Tests:**
+  - `tests/test_diff_parser.py` (20).
+  - `tests/test_fetch_pr.py` (35), with a fake client that returns the recorded responses **as JSON text**,
+    like the real server (so the `call_tool` fallback path is used). It covers:
+    - the 3 demo PRs: files, CI (success, success, failure), every labeled line changed, calls exactly
+      `get`/`get_files`/`get_diff`/`get_check_runs` (never `get_status`);
+    - the `PRInfo` fields; a hostile `body` never reaches the update; PR #3's exact lines;
+    - non-`.py` / `.pyi` / removed files dropped and a renamed file kept;
+    - pagination (150 files -> pages 1 and 2; exactly 100 -> an extra empty page; check runs over 2 pages
+      with the failure on page 2);
+    - every limit -> `FetchPRError`; an unparsable diff;
+    - all 12 `ci_status` cases;
+    - 8 unexpected response shapes -> a clean `FetchPRError`;
+    - a GitHub 404 -> `MCPToolError`.
+
+    Checked by breaking the code: keeping removed files fails 1, checking pending before failure fails 1.
+  - `tests/test_mcp_clients.py`: +4, the `ExceptionGroup` fix:
+    - an `MCPToolError` inside a **real stdio** session arrives unwrapped;
+    - any single error inside `open_servers()` arrives unwrapped;
+    - the second server failing gives a plain `MCPConnectionError`;
+    - several errors stay grouped.
+
+    Without the fix, the 3 real-stdio tests fail.
+- **Live check (read-only):** `fetch_pr` on demo PRs #1–#3 through the real GitHub server gives the same
+  files, lines and CI as the fixtures (#3: `shop/pricing.py [21..26]`, `CI=failure`).
+- 521 tests total, 0 skipped. Ruff clean.
 
 ## Sub-phase 4.1: State and Finding model (done)
 What works now:
@@ -946,6 +1031,6 @@ standard-library shop app with tests and pinned-SHA Actions CI, green on main. I
 `reviewer/mcp_clients.py` drives both servers over stdio from Python. 414 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 4.2: node `fetch_pr`: PR info, files, diff and CI status through the GitHub server
-  (`pull_request_read`; CI from `get_check_runs`, not `get_status`, per 3.3). Keep `.py` files only. Parse the
-  diff into changed line numbers (new-file side). Tests with mocked MCP responses, including diff edge cases.
+- Sub-phase 4.3: node `checkout`: shallow clone at the head SHA into `WORKSPACE_DIR/<repo>-<sha>`, **without
+  submodules** (D17). Reuse it if it exists; never log the token. Create the workspace folder (see Open
+  questions). Tests cover reuse, failure and no submodules.
