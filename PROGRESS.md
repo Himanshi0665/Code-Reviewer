@@ -5,13 +5,15 @@
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
 - **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
-- **Done:** Sub-phases 4.1–4.2 (ReviewState and Finding; fetch_pr node and diff parser)
-- **Next:** Sub-phase 4.3 (node: checkout)
+- **Done:** Sub-phases 4.1–4.3 (ReviewState and Finding; fetch_pr node and diff parser; checkout node)
+- **Next:** Sub-phase 4.4 (node: static_scan)
 
 ## Open questions
-- **4.3: the default `WORKSPACE_DIR` (`./workspace`) does not exist yet.** The analysis server refuses to start
-  without an existing absolute folder (2.1). Seen in 4.2 when `open_servers()` used the default. checkout (4.3)
-  must create the workspace folder before the analysis server is started.
+- **4.5: start the analysis server only after checkout.** ANSWERED in 4.3 for the folder itself: `checkout()`
+  creates `WORKSPACE_DIR` (`mkdir(parents=True, exist_ok=True)`). The analysis server still refuses to start
+  if the folder is missing (2.1), so 4.5's graph/CLI must either run checkout before `open_servers()`, or
+  create the workspace folder itself first (`open_servers()` with the default `./workspace` failed in 4.2 for
+  this reason).
 - **4.5: how the GitHub client reaches the `fetch_pr` node.** In 4.2 it is a parameter
   (`fetch_pr(state, github)`). 4.5 decides the LangGraph wiring (closure, or LangGraph's runtime context; check
   the docs then).
@@ -303,6 +305,32 @@
   tests missed it: they tested errors with the in-memory client, and only the *first* server failing. Fix:
   `_unwrap_single_error()` around `open_servers()` / `open_analysis_server()` re-raises a group holding exactly
   **one** error as itself. Several errors stay grouped, so nothing is lost.
+- **4.3, clone without a token (differs from Security Model #1, "read token used for cloning"; approved):**
+  the repo is public, and D18 allows only my demo repo or public repos. Our read token is public-only (3.1), so
+  it gives a clone nothing it would not get anonymously. A token would only add a way for it to leak (process
+  arguments, `.git/config`, git error messages). So `checkout` uses plain `https://github.com/<owner>/<repo>`.
+  The live run left no remote URL in `.git/config` (the commit is fetched by URL, not through a remote).
+- **4.3, how the copy is made:** `git init` into `<repo>-<sha>.partial-<random>`, then
+  `git fetch -q --depth 1 --no-tags --no-recurse-submodules <url> <sha>`, then `git checkout -q --detach
+  FETCH_HEAD`, then a HEAD check, then `os.replace()` into `<repo>-<sha>`. A failed run removes its partial
+  folder, so a half-finished checkout is never reused. Leftover `.partial-*` folders from an interrupted run
+  are removed. Fetching one commit by SHA works on GitHub (checked by experiment: ~1.6 s, 1 commit). Reuse
+  happens only if `git rev-parse HEAD` in the existing folder equals the SHA. Otherwise the folder is deleted
+  and fetched again. A symlinked target folder is refused. Every git call has a 120 s timeout.
+  Errors: `CheckoutError("Could not check out owner/repo at <short sha>: <last git stderr line>")`, with any
+  `user:pass@` removed from URLs. Logs give only the repo and the short SHA.
+- **4.3, git is isolated from the machine (full set, approved):** this machine's **system** git config sets a
+  credential helper, Git LFS filters and `autocrlf`, and any user can have aliases or hooks. So every git
+  command gets:
+  - `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=os.devnull` (no system or user config; checked: git reports no
+    config origins), and inherited `GIT_*` variables removed (e.g. `GIT_DIR`);
+  - `GIT_TERMINAL_PROMPT=0` (a missing or private repo fails at once with "terminal prompts disabled", no hang);
+  - `GIT_LFS_SKIP_SMUDGE=1` and `core.hooksPath=<empty temp folder>` (no LFS downloads, no hooks);
+  - `core.autocrlf=false` (files byte for byte as on GitHub, so line numbers and evidence match);
+  - `core.symlinks=false` (a link in the repo becomes a small text file; path safety, 1.1, handles links too);
+  - `protocol.file.allow=user` (git's default, set explicitly).
+- **4.3, folder name uses the full 40-character SHA (approved):** `WORKSPACE_DIR/<repo>-<sha>` (Section 4.3's
+  step 2). See Known limitations for Windows path length.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -312,6 +340,16 @@
   argument on its own line) has no new-side line, so static_scan and validate cannot attach a finding to it,
   and an inline comment cannot be placed on it. **Note for 7.1: do not plant bugs that are pure deletions**,
   because they cannot be matched to a new-side line. (Replacing a line is fine: it shows as `-` and `+`.)
+- **Windows path length with the full SHA (4.3, approved):** the folder name adds `<repo>-` plus 41 characters
+  (`.partial-<16 hex>` adds 25 more while fetching). Windows' classic limit is 260 characters for a full path.
+  A very deeply nested repo in a deep `WORKSPACE_DIR` can hit it, and git then fails the checkout ("Filename
+  too long"), which gives a clean `CheckoutError`. Fine for demo-repo. If it happens: use a shorter
+  `WORKSPACE_DIR`, or enable long paths (`core.longpaths`, Windows' LongPathsEnabled).
+- **No checkout size limit (4.3, approved):** a shallow fetch still downloads the whole tree at that commit. A
+  huge repo is fully downloaded (only the 120 s per-git-call timeout caps it). Not needed for demo-repo or
+  small public repos.
+- **Submodule folders are empty (4.3, by design, D17):** code inside a submodule is not reviewed. The
+  `.gitmodules` file is still there.
 - **Check-then-open race (path safety):** a path is checked and then opened. In theory, a link
   could be swapped between the check and the open. This needs someone who can already write
   inside our workspace. Mitigation: `read_code` opens the checked real path, not the original string.
@@ -336,6 +374,42 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 4.3: Node checkout (done)
+What works now:
+- **`reviewer/nodes/checkout.py`:** `checkout(state, workspace_dir, remote_base="https://github.com") ->
+  {"repo_dir": "<repo>-<sha>"}` (relative to the workspace, as `ReviewState` says), plus `checkout_dir_name()`
+  and `CheckoutError`. It is a plain sync function (git runs as a subprocess). Design under Decisions 4.3.
+  `remote_base` exists so tests can use local `file://` repos. 4.5 wires the node with the real workspace.
+- **`tests/test_checkout.py`:** 16 tests, no network. They build real local git repos (bare, as "remotes") in
+  `tmp_path`:
+  - fresh checkout into a workspace that does not exist yet: exact SHA, 1 commit (shallow), files byte for
+    byte, no `.partial-*` left;
+  - **reuse:** the second call runs only `git rev-parse` (no fetch);
+  - a folder at another commit, or not a git repo, is replaced; a leftover read-only `.partial-*` folder is
+    removed;
+  - **failures:** an unknown SHA, a missing repo (no prompt), a fetch timeout and git not installed each give
+    a one-line `CheckoutError` and leave no folder; URL credentials are removed from git's error text;
+  - **submodules:** the remote has a real submodule pointing at a third local repo. After checkout
+    `.gitmodules` exists, but the submodule folder is empty, `.git/modules` does not exist, and the
+    submodule's code is nowhere in the checkout;
+  - a symlink committed in the repo comes out as a plain text file;
+  - **isolation:** every git call gets the env set, all `-c` flags and the 120 s timeout; an inherited
+    `GIT_DIR` is removed; fetch has `--depth 1 --no-tags --no-recurse-submodules`; `git submodule` is never
+    run;
+  - the only log line is `Checked out owner/repo at <short sha>`.
+
+  Checked by breaking the code: no reuse fails 1, inheriting `GIT_*` fails 1, dropping `core.symlinks=false`
+  fails 1 (only the flag test: with system config ignored, Git for Windows already defaults to
+  `core.symlinks=false`, so the symlink test guards the setting on Linux/macOS, where git's default is true), not removing the
+  partial folder on failure fails 2, keeping old partial folders fails 1.
+- **Live check (demo PR #1, no token):** `checkout` into `./workspace` (git-ignored) ->
+  `demo-repo-f9a83a2c88ab287eb1cb8a0e48f07b75d182da23` in **1.8 s**, a second call reused it in **0.05 s**. HEAD
+  `f9a83a2c88ab…`, 1 commit, and `shop/catalog.py` line 55 is the planted f-string SQL (`... WHERE name =
+  '{name}'"`). `.git/config` holds only git's defaults plus `core.symlinks=false` (no remote, no token). No PR
+  code was run (D15).
+- Bandit on `checkout.py`: only B404/B603 (low: subprocess with a fixed argument list, no shell), as expected.
+- 537 tests total, 0 skipped. Ruff clean (`ruff check reviewer analysis_server tests --exclude tests/fixtures`).
 
 ## Sub-phase 4.2: Node fetch_pr (done)
 What works now:
@@ -1031,6 +1105,8 @@ standard-library shop app with tests and pinned-SHA Actions CI, green on main. I
 `reviewer/mcp_clients.py` drives both servers over stdio from Python. 414 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 4.3: node `checkout`: shallow clone at the head SHA into `WORKSPACE_DIR/<repo>-<sha>`, **without
-  submodules** (D17). Reuse it if it exists; never log the token. Create the workspace folder (see Open
-  questions). Tests cover reuse, failure and no submodules.
+- Sub-phase 4.4: node `static_scan`: call `run_security_scan` and `run_lint` through MCP on `changed_files` in
+  `repo_dir`, keep only issues on `changed_lines`, and convert them to `Finding`s (source `bandit` / `ruff`).
+  Done when demo PR #1's security bug (B608 at `shop/catalog.py:55`) is found. Decide there: `rule_id` and
+  bandit B101 in test files (see Open questions). Mind the 50-files-per-call limit (2.3) and bandit's 40-issue
+  cut (`truncated`).
