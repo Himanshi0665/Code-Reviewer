@@ -18,23 +18,23 @@
     requests per minute and 200K tokens per day for this model; those are not in the headers.
   - **Gemini sends no rate-limit headers** (checked: the response has none). Its limits are shown only in the AI
     Studio dashboard (https://aistudio.google.com/rate-limit), per project. You can read them there; I cannot.
+    **Not recorded yet:** your message had placeholders instead of the numbers for `gemini-3.8-flash` (RPM, RPD).
+    Once they are known, compare RPD with Groq's 100 per day. If Gemini's is higher, record the proposed D7
+    change: build with Gemini (with `LLM_CACHE` on) and keep Groq for comparison runs. No code change for this.
   - **What this means for 5.3 (investigate):**
     - every agent round re-sends the whole conversation, so tokens grow each round, and 8K tokens per minute is
       used up fast;
     - one `read_code` result of 200 lines can be 3–6K tokens by itself;
     - 5.3 must keep each request small: short `read_code` ranges, only the changed functions, compact tool
       results, few tool schemas, and probably a token estimate per request;
-    - a 429 waits for `Retry-After` (at most 30 s, 2 retries).
+    - a 429, 503, 504 or timeout is retried (at most 2 retries per call, waits capped at 30 s).
   - **What this means for Phase 7 (eval):** about 180 calls for one run is more than Groq's 100 per day, and
     probably more than 200K tokens per day too. Options to decide in Phase 7:
     - spread the run over 2+ days;
     - use Gemini, after you check its dashboard limits;
     - a paid Groq plan;
     - re-run from the cache, which only works when the prompts are identical.
-- **5.3: retry on 503 and timeouts? (seen live in 5.1, not built: the approved plan retries only 429).** Gemini
-  answered `503 "This model is currently experiencing high demand"` once and timed out (60 s) once, in about 6
-  tries. Today both are one-line `LLMError`s, and the review stops. A retry on 503/504 and timeouts (with the same
-  cap) would make the agent sturdier. Decide before 5.3.
+- **ANSWERED in 5.1 (follow-up): 503/504 and timeouts are retried** (see Decisions 5.1).
 - **Phase 7: should eval runs use the LLM cache?** With `LLM_CACHE=true`, a re-run with identical prompts costs
   nothing but measures nothing new. With it off, every run is real. Decide in 7.x.
 - **Phase 8: the GitHub server's own log lines on stderr (4.5, approved to leave as is).** Each CLI run shows
@@ -459,12 +459,17 @@
     and Groq's named replacement for Llama 3.3 70B, which was shut down on 2026-08-16); Gemini
     `gemini-3.8-flash` (newest stable Flash). `LLM_MODEL` overrides the default only for `LLM_PROVIDER`'s own
     provider.
-  - **Request:** `temperature: 0`; `tools` with `tool_choice: "auto"` when given; 60 s timeout. HTTP 429 is
-    retried twice, waiting for `Retry-After` (at most 30 s) or 2 s then 4 s.
+  - **Request:** `temperature: 0`; `tools` with `tool_choice: "auto"` when given; 60 s timeout.
+  - **Retries (429 in the plan; 503, 504 and timeouts added in a follow-up you approved, after Gemini answered
+    `503 "high demand"` once and timed out once live):** at most **2 retries per call**, shared by all
+    reasons. The wait is `Retry-After` if sent, else 2 s then 4 s, capped at 30 s. A timed-out request counts in
+    `llm.calls` (it reached the provider). Not retried: 400/404/500/502, rejected keys, and connection errors
+    (e.g. DNS). Worst case for one call: 3 x 60 s timeout + 2 s + 4 s, about 3 minutes.
   - **Reply:** `LLMReply(content, tool_calls)`. A `ToolCall` whose arguments are not a JSON object gets
     `arguments=None` with `raw_arguments` kept, so 5.3 can tell the model.
   - **Errors:** one-line `LLMError`, never the key or prompt text: rejected key (401/403, names the setting),
-    rate limit, other HTTP errors with the provider's own message (one line, at most 200 characters), timeout,
+    rate limit or unavailable after the retries (`gemini is unavailable (HTTP 503) after 2 retries: ...`), a timeout
+    after the retries, other HTTP errors with the provider's own message (one line, at most 200 characters), timeout,
     unreachable, unexpected reply.
   - **Counter:** `llm.calls` (real HTTP requests, including retries) and `llm.cache_hits`.
   - **Cache (`LLM_CACHE=true`):** the key is a sha256 of the provider, model, messages, tools, `tool_choice` and
@@ -555,7 +560,7 @@ What works now:
   `LLMReply` (+ `to_message()`), `ToolCall`, `LLMError`, `PROVIDERS`, and a demo, `uv run python -m reviewer.llm
   [groq|gemini]` (design under Decisions 5.1).
 - `.gitignore`: `.llm_cache/`. `.env.example`: the `LLM_MODEL` comment names the defaults. `config.py` is unchanged.
-- **`tests/test_llm.py`:** 47 tests with `httpx.MockTransport`, no network:
+- **`tests/test_llm.py`:** 60 tests with `httpx.MockTransport`, no network:
   - **switching `LLM_PROVIDER`** changes the URL, model and key (exact URL, `Authorization` header and body for
     both providers);
   - `LLM_MODEL` overrides only its own provider; a missing key gives `ConfigError`; the key is not in `repr`;
@@ -572,6 +577,15 @@ What works now:
     - `LLM_CACHE=false` always calls and writes nothing;
     - a corrupt file is ignored and rewritten, errors are never cached, files hold no key and no `.tmp` is left;
     - the default folder is in the current folder.
+  - **retries (follow-up, 13 tests):**
+    - 503, 504, read timeout and connect timeout are each retried, then succeed;
+    - 503 `Retry-After` is respected and capped;
+    - 503 and timeouts out of retries give one line with exactly 3 requests counted;
+    - 429, timeout and 503 share one budget (3 requests in total);
+    - 400/404/500/502 and connection errors are not retried.
+
+    Checked by breaking the code: no 503/504 retry fails 5 tests, timeouts not retried 4, timeouts not counted 3,
+    3 retries instead of 2 fails 5.
 
   Checked by breaking the code:
   - dropping the raw tool call fails 1 test;
@@ -599,13 +613,14 @@ What works now:
   - **Cache, live (Groq):** the same prompt twice gave `'ok'` / `'ok'`, 1 API call, 1 cache hit, 1 cache file,
     and no key in it.
   - About 8 Groq requests of today's 100 were used.
+  - After the retry follow-up, the Gemini demo still gives `'5'` in 2 API calls.
 - Docs checked (2026-12-22):
   - Groq: openai, tool-use, models, rate-limits (including the header meanings), deprecations, your-data.
   - Gemini (ai.google.dev now redirects to aistudio.google.com/docs): openai, function-calling, models,
     rate-limits, terms, thought-signatures.
   - PyPI: openai 3.74.1, groq 1.7.0, google-genai 3.12.0, langchain-groq 1.2.1, langchain-google-genai 4.6.1,
     langchain-core 1.9.6 (for the library choice).
-- 676 tests total, 0 skipped. Ruff clean. Bandit: no issues in `llm.py`.
+- 689 tests total, 0 skipped. Ruff clean. Bandit: no issues in `llm.py`.
 
 ## Sub-phase 4.6: Error handling (done)
 What works now:
@@ -1498,4 +1513,5 @@ have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipp
 - Sub-phase 5.2: `reviewer/prompts.py`, the investigate system prompt: role, the 4 categories, "evidence
   required", the untrusted-content rule (D14) and the output format. **Show the prompt to you before using it.**
   Done when you approve it. Keep it short: Groq's 8K tokens per minute (Open questions) applies to every request,
-  and the system prompt is in all of them. Decide the 503/timeout retry question before 5.3.
+  and the system prompt is in all of them. Record Gemini's dashboard limits (and the possible D7 change) when
+  they are known.

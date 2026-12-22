@@ -236,8 +236,8 @@ async def test_429_after_all_retries_is_an_error():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("response, message", [
-    (httpx.Response(503, json={"error": {"code": 503, "message": "This model is currently experiencing high demand."}}),
-     "gemini refused the request (HTTP 503): This model is currently experiencing high demand."),
+    (httpx.Response(500, json={"error": {"message": "Internal error"}}),
+     "gemini refused the request (HTTP 500): Internal error"),
     (httpx.Response(400, json=[{"error": {"message": "Function call is missing\na thought_signature"}}]),
      "gemini refused the request (HTTP 400): Function call is missing a thought_signature"),
     (httpx.Response(404, text="<html>not found</html>"), "gemini refused the request (HTTP 404): no details"),
@@ -253,7 +253,7 @@ async def test_other_http_errors_are_one_line(response, message):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("error, message", [
-    (httpx.ReadTimeout("slow"), "groq did not answer within 60s"),
+    (httpx.ReadTimeout("slow"), "groq did not answer within 60s after 2 retries"),
     (httpx.ConnectError("dns"), "Could not reach groq (ConnectError)"),
 ])
 async def test_network_errors(error, message):
@@ -294,6 +294,94 @@ async def test_key_never_in_logs_or_errors(caplog):
         await make(server).chat(HELLO)
 
     assert GROQ_KEY not in caplog.text and GROQ_KEY not in str(info.value)
+
+
+# --- retries for 503/504 and timeouts (added in 5.1 after the live Gemini check) ------------------------------
+
+HIGH_DEMAND = httpx.Response(503, json={"error": {"code": 503, "message": "This model is currently experiencing "
+                                                                          "high demand."}})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first", [HIGH_DEMAND, httpx.Response(504), httpx.ReadTimeout("slow"),
+                                   httpx.ConnectTimeout("slow")])
+async def test_unavailable_or_timeout_is_retried_then_succeeds(first):
+    _no_sleep.waits.clear()
+    server = Server(first, answer({"content": "ok"}))
+    llm = make(server, provider="gemini")
+
+    assert (await llm.chat(HELLO)).content == "ok"
+
+    assert len(server.requests) == 2 and llm.calls == 2  # a timed-out request counts as a call
+    assert _no_sleep.waits == [2.0]
+
+
+@pytest.mark.anyio
+async def test_503_retry_after_is_respected_and_capped():
+    _no_sleep.waits.clear()
+    server = Server(httpx.Response(503, headers={"retry-after": "5"}), httpx.Response(503, headers={"retry-after": "99"}),
+                    answer({"content": "ok"}))
+
+    await make(server, provider="gemini").chat(HELLO)
+
+    assert _no_sleep.waits == [5.0, 30.0]
+
+
+@pytest.mark.anyio
+async def test_503_after_all_retries_is_one_line():
+    server = Server(HIGH_DEMAND)
+    llm = make(server, provider="gemini")
+
+    with pytest.raises(LLMError) as info:
+        await llm.chat(HELLO)
+
+    assert str(info.value) == ("gemini is unavailable (HTTP 503) after 2 retries: This model is currently "
+                               "experiencing high demand.")
+    assert len(server.requests) == 3 and llm.calls == 3
+
+
+@pytest.mark.anyio
+async def test_timeouts_after_all_retries():
+    _no_sleep.waits.clear()
+    server = Server(httpx.ReadTimeout("slow"))
+    llm = make(server, provider="gemini")
+
+    with pytest.raises(LLMError, match=r"^gemini did not answer within 60s after 2 retries$"):
+        await llm.chat(HELLO)
+
+    assert len(server.requests) == 3 and llm.calls == 3
+    assert _no_sleep.waits == [2.0, 4.0]
+
+
+@pytest.mark.anyio
+async def test_all_retry_reasons_share_one_budget():
+    server = Server(httpx.Response(429), httpx.ReadTimeout("slow"), HIGH_DEMAND, answer({"content": "never"}))
+
+    with pytest.raises(LLMError, match=r"HTTP 503\) after 2 retries"):
+        await make(server, provider="gemini").chat(HELLO)
+
+    assert len(server.requests) == 3  # at most 2 retries per call, whatever the reason
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [400, 404, 500, 502])
+async def test_other_errors_are_not_retried(status):
+    server = Server(httpx.Response(status))
+
+    with pytest.raises(LLMError, match=rf"refused the request \(HTTP {status}\)"):
+        await make(server).chat(HELLO)
+
+    assert len(server.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_connection_errors_are_not_retried():
+    server = Server(httpx.ConnectError("dns"))
+
+    with pytest.raises(LLMError, match="Could not reach groq"):
+        await make(server).chat(HELLO)
+
+    assert len(server.requests) == 1
 
 
 # --- cache -------------------------------------------------------------------------------------------------

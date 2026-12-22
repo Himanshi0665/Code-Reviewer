@@ -47,7 +47,8 @@ PROVIDERS = {
 
 TEMPERATURE = 0  # repeatable answers, and a useful cache (Groq turns 0 into 1e-8)
 REQUEST_TIMEOUT_SECONDS = 60.0
-MAX_RETRIES = 2  # for HTTP 429 only
+MAX_RETRIES = 2  # per call, for the statuses below and for timeouts (all share this budget)
+RETRY_STATUSES = frozenset({429, 503, 504})  # rate limit; "high demand" / gateway timeout (seen live, Gemini)
 MAX_RETRY_WAIT_SECONDS = 30.0
 CACHE_DIR = Path(".llm_cache")  # git-ignored; delete it to clear the cache
 MAX_ERROR_DETAIL = 200
@@ -143,21 +144,30 @@ class LLM:
         async with httpx.AsyncClient(base_url=self.provider.base_url, timeout=REQUEST_TIMEOUT_SECONDS,
                                      transport=self.transport) as client:
             for attempt in range(MAX_RETRIES + 1):
+                last_try = attempt == MAX_RETRIES
                 try:
                     response = await client.post("/chat/completions", json=body, headers=headers)
                 except httpx.TimeoutException:
-                    raise LLMError(f"{name} did not answer within {REQUEST_TIMEOUT_SECONDS:.0f}s") from None
+                    self.calls += 1  # the request reached the provider and may count against the limits
+                    if last_try:
+                        raise LLMError(f"{name} did not answer within {REQUEST_TIMEOUT_SECONDS:.0f}s "
+                                       f"after {MAX_RETRIES} retries") from None
+                    await self._wait(None, attempt, "timed out")
+                    continue
                 except httpx.HTTPError as exc:
                     raise LLMError(f"Could not reach {name} ({type(exc).__name__})") from None
                 self.calls += 1
                 self.rate_limits = {k: v for k, v in response.headers.items() if k.startswith("x-ratelimit-limit")}
-                if response.status_code == 429 and attempt < MAX_RETRIES:
-                    wait = _retry_wait(response, attempt)
-                    logger.warning("%s rate limit (HTTP 429); retrying in %.0fs", name, wait)
-                    await asyncio.sleep(wait)
+                if response.status_code in RETRY_STATUSES and not last_try:
+                    await self._wait(response, attempt, f"HTTP {response.status_code}")
                     continue
                 return self._message_from(response)
         raise AssertionError("unreachable")  # the loop always returns or raises
+
+    async def _wait(self, response: httpx.Response | None, attempt: int, reason: str) -> None:
+        wait = _retry_wait(response, attempt)
+        logger.warning("%s %s; retrying in %.0fs", self.provider.name, reason, wait)
+        await asyncio.sleep(wait)
 
     def _message_from(self, response: httpx.Response) -> dict[str, Any]:
         name, status = self.provider.name, response.status_code
@@ -165,6 +175,9 @@ class LLM:
             raise LLMError(f"{name} rejected the API key (HTTP {status}). Check {self.provider.key_setting} in .env.")
         if status == 429:
             raise LLMError(f"{name} rate limit reached (HTTP 429) after {MAX_RETRIES} retries; try again later")
+        if status in RETRY_STATUSES:
+            raise LLMError(f"{name} is unavailable (HTTP {status}) after {MAX_RETRIES} retries: "
+                           f"{_error_detail(response)}")
         if status >= 400:
             raise LLMError(f"{name} refused the request (HTTP {status}): {_error_detail(response)}")
         try:
@@ -204,9 +217,10 @@ class LLM:
         os.replace(tmp, self.cache_dir / f"{key}.json")  # never a half-written file under the real name
 
 
-def _retry_wait(response: httpx.Response, attempt: int) -> float:
+def _retry_wait(response: httpx.Response | None, attempt: int) -> float:
+    """Retry-After if the provider sent one, else 2 s then 4 s; never more than MAX_RETRY_WAIT_SECONDS."""
     try:
-        wait = float(response.headers.get("retry-after", ""))
+        wait = float(response.headers.get("retry-after", "") if response is not None else "")
     except ValueError:
         wait = 2.0 ** (attempt + 1)
     return min(max(wait, 0.0), MAX_RETRY_WAIT_SECONDS)
