@@ -4,10 +4,17 @@
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
-- **Next:** Phase 3, Sub-phase 3.1 (tokens and GitHub server options)
+- **Done:** Sub-phase 3.1 (tokens in `.env`, GitHub server choice: local binary v2.4.1)
+- **Next:** Sub-phase 3.2 (connect the official GitHub server, read-only)
 
 ## Open questions
-- None.
+- **3.3 / 4.2: can our fine-grained read token read CI results?** GitHub's PAT docs list *"Using fine-grained
+  personal access token to call the Checks API"* as not supported. GitHub Actions reports results as **check
+  runs**, not commit statuses, so the GitHub MCP server's `pull_request_read` `get_check_runs` may fail with
+  our token, and `get_status` (combined commit status) may be empty. **Test in 3.3**, once demo-repo has a CI
+  run. **Fallback:** the Actions workflow-runs API (`GET /repos/{owner}/{repo}/actions/runs`, filtered by the
+  PR's head SHA), which the docs map to **Actions: read** for fine-grained tokens. On a public repo that is
+  public data; otherwise the read token needs Actions read added. Decide in 3.3 or 4.2.
 
 ## Decisions made during the build
 - **1.1, analysis_server independence (D3):** `analysis_server` never imports from `reviewer`.
@@ -107,6 +114,34 @@
   **stderr**, and stdout stayed pure JSON-RPC. So a stray write during a tool call (ours or a child
   process's) cannot corrupt the channel; a `print()` **before** `mcp.run()` still can (the 2.1 test catches
   that). Our own layer stays: bandit/ruff use `capture_output=True`, and the "never `print()`" rule stands.
+- **3.1, read token is public-only (differs from Security Model #1, approved):** `demo-repo` is **public**, and
+  GitHub's docs say *"Tokens always include read-only access to all public repositories on GitHub."* So
+  `GITHUB_READ_TOKEN` was created with **Repository access: Public repositories (read-only)** and no repository
+  permissions. Security Model #1 lists Metadata, Contents, Pull requests and Actions (read). For public
+  repos these become automatic read access instead of permissions you pick. Why: it is the narrowest
+  possible token. It cannot read any private repo or write anything, which also enforces D18 (only my demo
+  repo or public repos). Cost: if a private repo were ever reviewed, the token would need "Only select
+  repositories" plus those read permissions. D18 rules that out.
+- **3.1, write token:** `GITHUB_WRITE_TOKEN` has **Only select repositories: `Himanshi0665/demo-repo`**,
+  **Pull requests: Read and write**, and Metadata read (required, added automatically). Nothing else. It is
+  used only by the publisher (6.4).
+- **3.1, token expiry:** both tokens are fine-grained with a **90-day** expiry, created 2026-12-22. They
+  **expire on 2027-03-22**, as shown on GitHub. Renew both before Phase 7's
+  eval runs if they would expire during them. If a token leaks: delete it, create a new one (Security Model #11).
+- **3.1, GitHub MCP server: local prebuilt binary v2.4.1 (option A, approved).** Download and checksum check
+  in 3.2. Asset `github-mcp-server_Windows_x86_64.zip`, sha256 published by the release API
+  `afd67ae06e307298d63335ff9621d2294e50bcdd05acf96f2437686593c87c99`, release immutable, with
+  `github-mcp-server_2.4.1_checksums.txt`. Run as `github-mcp-server stdio`, with the token in
+  `GITHUB_PERSONAL_ACCESS_TOKEN` (server environment) and `--read-only` plus `--toolsets` / `--tools`.
+  Why A:
+  - it is the only option that pins an exact, checksum-verified version without Docker (Security Model #12);
+  - it uses stdio with an env-var token, the same as our own server, so 3.5's client uses one transport
+    (`StdioServerParameters(env=...)`) for both.
+
+  Rejected:
+  - **B, Docker image:** adds Docker to the project, a gray area under the "no Docker" scope rule.
+  - **C, remote `api.githubcopilot.com/mcp/`:** cannot be pinned (*"we regularly update the remote server"*),
+    needs "applicable policies", and would need a second (HTTP) client path in 3.5.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -135,6 +170,32 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 3.1: Tokens and server options (done)
+What works now:
+- `.env` created from `.env.example`. `ALLOWED_REPOS=Himanshi0665/demo-repo`. Both tokens were pasted in by
+  me (never shown in chat or logs). Still git-ignored (`git check-ignore -v .env` -> `.gitignore:2`).
+  `.env.example` unchanged.
+- demo-repo `Himanshi0665/demo-repo` exists on GitHub (public, empty), created now so the write token could be
+  limited to it (option (a)). Its content comes in 3.3.
+- **Token check** (throwaway script in the scratchpad, loads `.env` through `reviewer.config.load_settings()`,
+  prints no token, header or body). For both tokens: set, `github_pat_` format, no surrounding whitespace,
+  one read-only `GET /repos/Himanshi0665/demo-repo` -> **HTTP 200**. The first run showed the read token as not
+  set (the paste had not been saved). It passed after the fix.
+- Token permissions, expiry and the server choice are under Decisions (3.1). The Checks API concern is under
+  Open questions.
+- No code changed. Tests not re-run (nothing they cover changed).
+
+Docs checked (2026-12-22):
+- GitHub: managing-your-personal-access-tokens; permissions-required-for-fine-grained-personal-access-tokens;
+  REST pulls/reviews, checks/runs, commits/statuses.
+- github-mcp-server: README, releases (v2.4.1 via the public releases API), docs/remote-server.md,
+  docs/server-configuration.md, docs/installation-guides/install-claude.md.
+- Claude Code: code.claude.com/docs/en/mcp.
+- MCP Python SDK: client/transports.
+- Not verbatim (from page summaries): the exact UI label of the public-only repository access option, the
+  pull_requests tool list, and the endpoint-to-permission rows for Pull requests, Commit statuses and Metadata.
+  Re-check the tool list in 3.2 against the binary itself.
 
 ## Sub-phase 2.5: Connect to Claude Code (done)
 What works now:
@@ -543,7 +604,12 @@ Docs: https://docs.langchain.com/oss/python/langgraph/ (overview, graph-api, int
 
 ### GitHub official MCP server (for Phase 3)
 Docs: https://github.com/github/github-mcp-server (README, releases, docs/remote-server.md, docs/server-configuration.md).
-- **Latest release: v2.3.0** (24 Nov 2026). Pin this version when installing in 3.2 (Security Model #12).
+- **Latest release: v2.3.0** (24 Nov 2026). **Superseded in 3.1:** latest is **v2.4.1** (17 Dec 2026,
+  immutable release, per-asset sha256 plus `checksums.txt`). Pin v2.4.1 in 3.2 (Security Model #12).
+- Re-checked 2026-12-22 (3.1): `pull_request_read` methods include `get`, `get_diff`, `get_files`,
+  `get_status`, `get_check_runs`, `get_commits`, `get_reviews`, `get_review_comments`, `get_comments` (from a
+  summary); read-only wins over `--tools`; `--exclude-tools` wins over toolsets/tools; remote is not
+  pinnable.
 - Ways to run: **remote** (hosted by GitHub, `https://api.githubcopilot.com/mcp/`, OAuth or PAT as Bearer header);
   **local** via Docker image `ghcr.io/github/github-mcp-server`, prebuilt release binaries, or `go build`
   (`github-mcp-server stdio`, PAT in `GITHUB_PERSONAL_ACCESS_TOKEN`). Choice is made in 3.1.
@@ -580,5 +646,6 @@ MCP layer (in-memory and real stdio). Verified in MCP Inspector, then registered
 scope), where Claude answered questions about the sample project using the tools. 401 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 3.1: explain the exact fine-grained permissions for both tokens; check the official GitHub
-  MCP server docs again (local vs remote) and ask for a choice; record it here.
+- Sub-phase 3.2: download `github-mcp-server_Windows_x86_64.zip` v2.4.1 and verify its sha256; run it in
+  read-only mode with only the needed toolsets/tools; register it in Claude Code (local scope, token in the
+  server's env); check that Claude Code can read a public PR's files and diff.
