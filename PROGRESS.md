@@ -17,10 +17,26 @@
     (TPM)"*. So we have **100 requests per day and 8,000 tokens per minute**. Groq's docs table also lists 10
     requests per minute and 200K tokens per day for this model; those are not in the headers.
   - **Gemini sends no rate-limit headers** (checked: the response has none). Its limits are shown only in the AI
-    Studio dashboard (https://aistudio.google.com/rate-limit), per project. You can read them there; I cannot.
-    **Not recorded yet:** your message had placeholders instead of the numbers for `gemini-3.8-flash` (RPM, RPD).
-    Once they are known, compare RPD with Groq's 100 per day. If Gemini's is higher, record the proposed D7
-    change: build with Gemini (with `LLM_CACHE` on) and keep Groq for comparison runs. No code change for this.
+    Studio dashboard (https://aistudio.google.com/rate-limit), per Google project. **From your AI Studio dashboard
+    (free tier, `gemini-3.8-flash`, 2026-12-23): 5 requests per minute, 250K tokens per minute, 20 requests per
+    day.** It already showed 21/20 used that day, so Gemini was out of quota until the daily reset (midnight
+    Pacific time, per Google's docs).
+
+    | Free tier | Requests per day | Requests per minute | Tokens per minute | Source |
+    |---|---|---|---|---|
+    | Groq `openai/gpt-oss-120b` | **100** | 10 (docs) | **8,000** | response headers (docs: 200K tokens/day) |
+    | Gemini `gemini-3.8-flash` | **20** | **5** | **250,000** | your AI Studio dashboard |
+
+  - **Conclusions (yours, recorded 2026-12-23):**
+    - **D7 stays as it is.** Gemini's daily limit (20) is lower than Groq's (100), so we build with Groq and use
+      Gemini only for the final comparison runs. Gemini's large token budget (250K/min) does not help when only 20
+      requests a day are allowed.
+    - **Neither free tier fits a full eval run (~180 calls) in one day.** Phase 7 options: spread the run over
+      several days, use the cache, or a small paid plan.
+    - **Design goal for 5.3: as few LLM calls and tokens per PR as possible.**
+    - **Gemini limits are per Google project.** You will move the reviewer to its own Google project, so other apps
+      do not use its quota. (That may also explain the 21/20: other use in the same project.) The API key in
+      `.env` will change then; nothing in the code depends on the project.
   - **What this means for 5.3 (investigate):**
     - every agent round re-sends the whole conversation, so tokens grow each round, and 8K tokens per minute is
       used up fast;
@@ -28,12 +44,13 @@
     - 5.3 must keep each request small: short `read_code` ranges, only the changed functions, compact tool
       results, few tool schemas, and probably a token estimate per request;
     - a 429, 503, 504 or timeout is retried (at most 2 retries per call, waits capped at 30 s).
-  - **What this means for Phase 7 (eval):** about 180 calls for one run is more than Groq's 100 per day, and
-    probably more than 200K tokens per day too. Options to decide in Phase 7:
-    - spread the run over 2+ days;
-    - use Gemini, after you check its dashboard limits;
-    - a paid Groq plan;
-    - re-run from the cache, which only works when the prompts are identical.
+  - **What this means for Phase 7 (eval):** about 180 calls for one run is more than Groq's 100 per day (and
+    probably more than its 200K tokens per day), and 9 times Gemini's 20 per day. Options to decide in Phase 7:
+    - spread the run over several days;
+    - re-run from the cache, which only works when the prompts are identical;
+    - a small paid plan.
+
+    Fewer calls per PR (the 5.3 design goal) helps all three.
 - **ANSWERED in 5.1 (follow-up): 503/504 and timeouts are retried** (see Decisions 5.1).
 - **Phase 7: should eval runs use the LLM cache?** With `LLM_CACHE=true`, a re-run with identical prompts costs
   nothing but measures nothing new. With it off, every run is real. Decide in 7.x.
@@ -1513,5 +1530,5 @@ have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipp
 - Sub-phase 5.2: `reviewer/prompts.py`, the investigate system prompt: role, the 4 categories, "evidence
   required", the untrusted-content rule (D14) and the output format. **Show the prompt to you before using it.**
   Done when you approve it. Keep it short: Groq's 8K tokens per minute (Open questions) applies to every request,
-  and the system prompt is in all of them. Record Gemini's dashboard limits (and the possible D7 change) when
-  they are known.
+  and the system prompt is in all of them. The 5.3 design goal is as few LLM calls and tokens per PR as possible
+  (see Open questions: free-tier limits).
