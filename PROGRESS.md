@@ -5,9 +5,26 @@
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
 - **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
-- **Next:** Phase 4, Sub-phase 4.1 (state and Finding model)
+- **Done:** Sub-phase 4.1 (ReviewState and the shared Finding model)
+- **Next:** Sub-phase 4.2 (node: fetch_pr)
 
 ## Open questions
+- **4.4: should `Finding` get an optional `rule_id` (e.g. `B608`, `E722`)?** Left out in 4.1 (approved), because
+  Section 4.4's format has no such field. Decide in 4.4, where bandit and ruff issues become Findings. It
+  would help 5.4's de-duplication and the 7.5 analysis, and `evals/labels.yaml` already writes
+  `expected_source: bandit B608`. Adding it means changing `Finding` (and its test that rejects `rule_id`).
+- **6.1 MUST pass `reviewer.state.CHECKPOINT_TYPES` to the checkpointer's serializer:**
+  `InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES))` (or the same `serde` on any
+  other checkpointer). The list was added in 4.1 (approved). Background below.
+- **Background (found in 4.1): LangGraph will block our model types in checkpoints unless they are allow-listed.**
+  Restoring `PRRef` / `PRInfo` / `Finding` from a checkpoint works in langgraph 1.3.2, but it logs
+  `Deserializing unregistered type reviewer.state.PRRef from checkpoint. This will be blocked in a future
+  version. Set LANGGRAPH_STRICT_MSGPACK=true to block now, or add to allowed_msgpack_modules to allow explicitly`.
+  **Tested with `LANGGRAPH_STRICT_MSGPACK=true`: a blocked model comes back as a plain `dict`, silently, with no
+  error.** Fix (checked): `JsonPlusSerializer(allowed_msgpack_modules=[("reviewer.state", "PRRef"),
+  ("reviewer.state", "PRInfo"), ("reviewer.state", "Finding")])` restores the real types with no warning, passed
+  as `InMemorySaver(serde=...)`. Safe today because langgraph is pinned.
+  **Done in 4.1:** `CHECKPOINT_TYPES` in `state.py`, next to the models.
 - **5.3: how are MCP tools connected to the LLM? (must be decided in 5.3).** 3.5 gives us raw MCP sessions
   (`reviewer/mcp_clients.py`: `Servers`, `call_tool`, `tool_names`), not LLM tools. 5.3 must choose between
   turning `list_tools()` schemas into the chosen LLM's tool format ourselves, or a library (re-check
@@ -243,6 +260,19 @@
   `MCPConnectionError("Could not start the <name> MCP server")`, with the type logged and no command line or
   token. Any other error propagates, so a bug is not hidden as "could not start". The first version caught
   `Exception`; ruff's BLE001 led to this narrower check.
+- **4.1, state design (approved):** `ReviewState` is a **TypedDict** (`total=False`) holding **Pydantic
+  models**. LangGraph docs: *"Prefer `TypedDict` or `dataclass` for performance"*. A Pydantic state is
+  validated only on *"inputs to the first node in the graph, not on subsequent nodes or outputs"*. So
+  validation happens where data is created: each node builds `Finding` / `PRInfo` objects. **No reducers.**
+  Each key has exactly one writer node, so an update replaces the value (*"If no reducer is specified,
+  updates to that key replace the previous value"*).
+- **4.1, models:** all frozen, with `extra="forbid"`.
+  - `Finding`: exactly Section 4.4. `file` is relative with `/` (no absolute path, drive, backslash or
+    `..`), `line >= 1`, `message` / `evidence` not blank, and Literals for category, severity and source.
+  - `PRRef`: GitHub name rules for owner (<= 39) and repo (<= 100, not `.`/`..`), `number >= 1`, and
+    `full_name`.
+  - `PRInfo`: `title, author, head_sha` (40 lower-case hex), `base_ref, url` (https), `ci_status`
+    (`success | failure | pending | none`). **No PR description (D14, approved).**
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -271,6 +301,49 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 4.1: State and Finding model (done)
+What works now:
+- `reviewer/state.py`: `Finding`, `PRRef`, `PRInfo`, `ReviewState`, and the Literal types `Category`,
+  `Severity`, `Source`, `CIStatus`, `Approval` (design under Decisions 4.1).
+- **`CHECKPOINT_TYPES`** (approved addition): the `(module, class name)` pairs of every model in `state.py`, for
+  `JsonPlusSerializer(allowed_msgpack_modules=...)`. **6.1 must pass it to the checkpointer** (see Open
+  questions). Two tests:
+  - `test_every_model_in_state_is_in_checkpoint_types` scans `state.py` for Pydantic models and fails if one
+    is missing from the list;
+  - `test_checkpoint_types_restore_each_model_in_strict_mode` runs a **subprocess with the real
+    `LANGGRAPH_STRICT_MSGPACK=true`** (LangGraph reads it once at import, so patching its private
+    `_msgpack.STRICT_MSGPACK_ENABLED` would tie the test to internals). With the list, each model comes
+    back as itself with no warning. Without it, each comes back as `dict` (the risk it guards against).
+
+  Checked by breaking the code: removing `Finding` from the list fails both tests; adding an unlisted model
+  fails the coverage test.
+
+  | `ReviewState` key | Type | Writer |
+  |---|---|---|
+  | `pr` | `PRRef` | CLI (input) |
+  | `pr_info` | `PRInfo` | fetch_pr |
+  | `changed_files` | `list[str]` (.py only) | fetch_pr |
+  | `changed_lines` | `dict[str, list[int]]` (new-file side) | fetch_pr |
+  | `repo_dir` | `str` (relative to `WORKSPACE_DIR`) | checkout |
+  | `static_findings` / `candidate_findings` / `final_findings` | `list[Finding]` | static_scan / investigate / validate |
+  | `approval` | `"approved" \| "rejected" \| None` | human_approval |
+
+- `tests/test_state.py`: 48 tests (46 + the 2 allow-list tests above):
+  - valid models;
+  - every bad Literal, `line` 0 or negative, 6 kinds of bad path, blank `message` / `evidence`, every field
+    required, an unknown field (`rule_id`) rejected, frozen, equal by value;
+  - `PRRef` name rules and `number`;
+  - `PRInfo` sha, url, `ci_status`, and that `body` is rejected (D14);
+  - **LangGraph:** a tiny `StateGraph(ReviewState)` compiles and a node update replaces its key while
+    other keys stay;
+  - **Checkpoint round trip with `InMemorySaver`:** `Finding` / `PRRef` / `PRInfo` come back as their real
+    types, and `approval=None` survives;
+  - `JsonPlusSerializer` round trip restores the types.
+- Docs checked (2026-12-22): LangGraph graph-api, graph-api-state, use-graph-api, checkpointers (quotes
+  above). Then found by experiment: the "unregistered type" warning and the silent dict in strict mode (see
+  Open questions, 6.1).
+- 462 tests total, 0 skipped. Ruff clean.
 
 ## Sub-phase 3.5: Python MCP client (done)
 What works now:
@@ -873,4 +946,6 @@ standard-library shop app with tests and pinned-SHA Actions CI, green on main. I
 `reviewer/mcp_clients.py` drives both servers over stdio from Python. 414 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 4.1: `reviewer/state.py` with a small state and the shared Finding model (Section 4.4).
+- Sub-phase 4.2: node `fetch_pr`: PR info, files, diff and CI status through the GitHub server
+  (`pull_request_read`; CI from `get_check_runs`, not `get_status`, per 3.3). Keep `.py` files only. Parse the
+  diff into changed line numbers (new-file side). Tests with mocked MCP responses, including diff edge cases.
