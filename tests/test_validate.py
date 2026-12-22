@@ -1,0 +1,285 @@
+"""5.4: validate, code checks. The real analysis server (in memory) on demo PR #1's files and a small repo."""
+
+import json
+from pathlib import Path
+
+import pytest
+from mcp import Client
+
+from analysis_server import server
+from reviewer import mcp_clients
+from reviewer.diff_parser import changed_lines
+from reviewer.mcp_clients import MCPConnectionError
+from reviewer.nodes.validate import (
+    CodeChecks,
+    Dropped,
+    check_findings,
+    evidence_lines,
+    find_evidence_line,
+    remove_duplicates,
+)
+from reviewer.state import Finding
+
+FIXTURES = (Path(__file__).parent / "fixtures").resolve()
+SQL = """f"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\""""
+
+APP = """\
+import functools
+
+
+@functools.cache
+def price(cents):
+    t = cents * 2
+    return t
+
+
+def untouched(x):
+    return x
+
+
+def compute(values):
+    result = sum(v * 2 for v in values if v is not None)
+    return result
+"""
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+def llm(file, line, evidence, category="bug", severity="medium", message="m"):
+    return Finding(file=file, line=line, category=category, severity=severity, message=message, evidence=evidence,
+                   source="llm")
+
+
+B608 = Finding(file="shop/catalog.py", line=55, category="security", severity="medium", message="B608 ...",
+               evidence=SQL, source="bandit", rule_id="B608")
+
+
+async def check(state, *candidates, static=()):
+    state = {**state, "candidate_findings": list(candidates), "static_findings": list(static)}
+    async with Client(server.mcp) as client:
+        return await check_findings(state, client)
+
+
+def reasons(result: CodeChecks):
+    return [(d.finding.file, d.finding.line, d.reason) for d in result.dropped]
+
+
+@pytest.fixture
+def pr1(monkeypatch):
+    """Demo PR #1's changed files (copied from its checkout, never run) and its recorded diff."""
+    monkeypatch.setenv("WORKSPACE_DIR", str(FIXTURES))
+    diff = json.loads((FIXTURES / "github" / "pr1.json").read_text(encoding="utf-8"))["get_diff"]["diff"]
+    return {"repo_dir": "demo_pr1", "changed_lines": changed_lines(diff)}  # catalog.py: 52-59
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    workspace = tmp_path / "ws"
+    (workspace / "repo").mkdir(parents=True)
+    (workspace / "repo" / "app.py").write_text(APP, encoding="utf-8")
+    (workspace / "repo" / "broken.py").write_text("def f(:\n    pass\n", encoding="utf-8")
+    monkeypatch.setenv("WORKSPACE_DIR", str(workspace))
+    # price() body (6-7) and compute()'s first line (15) changed; the def lines did not
+    return {"repo_dir": "repo", "changed_lines": {"app.py": [6, 7, 15], "broken.py": [2]}}
+
+
+# --- real findings pass --------------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_correct_finding_is_kept_unchanged(pr1):
+    finding = llm("shop/catalog.py", 55, SQL, category="security", severity="high")
+
+    result = await check(pr1, finding)
+
+    assert result == CodeChecks(kept=[finding], dropped=[])
+
+
+# --- fake files, lines and evidence are removed ------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_fake_findings_are_removed_with_reasons(repo):
+    result = await check(
+        repo,
+        llm("other.py", 3, "x = 1"),                                  # not part of the PR
+        llm("app.py", 15, "result = eval(values)"),                     # made-up evidence
+        llm("app.py", 12, "result = sum(v * 2 for v in values if v is not None)"),  # evidence 3 lines away
+        llm("app.py", 12, "return x"),                                  # evidence on an unchanged line
+        llm("app.py", 500, "return result"),                            # past the end of the file
+        llm("app.py", 15, "v * 2"),                                     # too short for a fragment
+    )
+
+    assert result.kept == []
+    assert reasons(result) == [
+        ("other.py", 3, "file is not a changed file in this PR"),
+        ("app.py", 15, "evidence not found within 2 lines of line 15"),
+        ("app.py", 12, "evidence not found within 2 lines of line 12"),
+        ("app.py", 12, "line 11 is not a changed line"),
+        ("app.py", 500, "line 500 cannot be read (past the end of the file?)"),
+        ("app.py", 15, "evidence not found within 2 lines of line 15"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_wrong_line_within_two_moves_to_the_evidence_line(repo):
+    result = await check(repo, llm("app.py", 13, "result = sum(v * 2 for v in values if v is not None)"),
+                         llm("app.py", 8, "t = cents * 2"))
+
+    assert [(f.line, f.evidence) for f in result.kept] == [
+        (6, "t = cents * 2"), (15, "result = sum(v * 2 for v in values if v is not None)")]
+    assert result.dropped == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("evidence", [
+    "    result   = sum(v * 2 for v in values if v is not None)  ",  # whitespace differs
+    "15|     result = sum(v * 2 for v in values if v is not None)",  # copied the "N| " prefix
+    "sum(v * 2 for v in values",                                       # a fragment of 10+ characters
+])
+async def test_evidence_forms_that_match(repo, evidence):
+    result = await check(repo, llm("app.py", 15, evidence))
+    assert [f.line for f in result.kept] == [15]
+
+
+@pytest.mark.anyio
+async def test_a_short_evidence_must_be_the_whole_line(repo):
+    result = await check(repo, llm("app.py", 7, "return t"), llm("app.py", 7, "turn t"))
+
+    assert [f.evidence for f in result.kept] == ["return t"]
+    assert reasons(result) == [("app.py", 7, "evidence not found within 2 lines of line 7")]
+
+
+@pytest.mark.anyio
+async def test_multi_line_evidence_must_match_every_line(repo):
+    result = await check(repo, llm("app.py", 6, "t = cents * 2\nreturn t"),
+                         llm("app.py", 6, "t = cents * 2\nreturn cents"))
+
+    assert [f.evidence for f in result.kept] == ["t = cents * 2\nreturn t"]
+    assert len(result.dropped) == 1
+
+
+def test_nearest_line_wins_and_the_earlier_on_a_tie():
+    window = {1: "x = 1", 2: "y = 2", 3: "x = 1"}
+    assert find_evidence_line(["x = 1"], window, 2) == 1
+    assert find_evidence_line(["x = 1"], window, 3) == 3
+    assert find_evidence_line(["z = 3"], window, 2) is None
+
+
+def test_evidence_lines_are_normalized():
+    assert evidence_lines("  12|   a  =  1\n\n13| b\n") == ["a = 1", "b"]
+    assert evidence_lines(" \n ") == []
+
+
+# --- missing_test on the def line --------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_missing_test_on_the_def_line_outside_the_diff_is_kept(repo):
+    finding = llm("app.py", 5, "def price(cents):", category="missing_test", severity="low")
+
+    result = await check(repo, finding)
+
+    assert result.kept == [finding]  # line 5 is not changed, but price() (decorated, starts at 4) has changes
+
+
+@pytest.mark.anyio
+async def test_missing_test_rules_are_strict(repo):
+    result = await check(
+        repo,
+        llm("app.py", 4, "@functools.cache", category="missing_test"),       # decorator, not the def
+        llm("app.py", 10, "def untouched(x):", category="missing_test"),     # a function with no changes
+        llm("app.py", 5, "def price(cents):", category="bug"),               # only missing_test may use a def
+        llm("broken.py", 1, "def f(:", category="missing_test"),             # unparsable file
+    )
+
+    assert result.kept == []
+    assert reasons(result) == [
+        ("app.py", 4, "line 4 is not a changed line"),
+        ("app.py", 10, "line 10 is not a changed line"),
+        ("app.py", 5, "line 5 is not a changed line"),
+        ("broken.py", 1, "line 1 is not a changed line"),
+    ]
+
+
+# --- duplicates -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_pr1_llm_finding_that_repeats_b608_is_dropped(pr1):
+    result = await check(pr1, llm("shop/catalog.py", 55, SQL, category="security", severity="high"), static=[B608])
+
+    assert result.kept == []
+    assert reasons(result) == [("shop/catalog.py", 55, "duplicate of bandit B608 at shop/catalog.py:55")]
+
+
+@pytest.mark.anyio
+async def test_neighbouring_lines_of_one_statement_are_duplicates(pr1):
+    # `row = conn.execute(` (54) and the f-string (55) are one statement: the same SQL injection.
+    result = await check(pr1, llm("shop/catalog.py", 54, "row = conn.execute(", category="security"),
+                         static=[B608])
+
+    assert reasons(result) == [("shop/catalog.py", 54, "duplicate of bandit B608 at shop/catalog.py:55")]
+
+
+@pytest.mark.anyio
+async def test_same_place_other_category_is_kept(pr1):
+    finding = llm("shop/catalog.py", 56, ").fetchone()", category="error_handling")
+
+    result = await check(pr1, finding, static=[B608])
+
+    assert result.kept == [finding]
+
+
+@pytest.mark.anyio
+async def test_duplicates_are_found_after_the_line_move(pr1):
+    # Reported 2 lines too low, moved to 55, then a duplicate of B608.
+    result = await check(pr1, llm("shop/catalog.py", 57, SQL, category="security"), static=[B608])
+
+    # the dropped finding is the moved one (what the duplicate check compared)
+    assert reasons(result) == [("shop/catalog.py", 55, "duplicate of bandit B608 at shop/catalog.py:55")]
+
+
+def test_llm_duplicates_keep_the_most_severe():
+    low = llm("a.py", 10, "x", severity="low")
+    high = llm("a.py", 11, "y", severity="high")
+    far = llm("a.py", 14, "z", severity="low")
+
+    kept, dropped = remove_duplicates([low, high, far], static=[])
+
+    assert kept == [high, far]
+    assert dropped == [Dropped(low, "duplicate of llm at a.py:11")]
+
+
+# --- errors and logging ---------------------------------------------------------------------------------------
+
+
+class LostServer:
+    async def call_tool(self, *args, **kwargs):
+        raise mcp_clients.MCPError(code=mcp_clients.mcp_types.CONNECTION_CLOSED, message="Connection closed")
+
+
+@pytest.mark.anyio
+async def test_a_lost_server_stops_the_review():
+    state = {"repo_dir": "repo", "changed_lines": {"app.py": [1]}, "candidate_findings": [llm("app.py", 1, "x")]}
+    with pytest.raises(MCPConnectionError):
+        await check_findings(state, LostServer())
+
+
+@pytest.mark.anyio
+async def test_no_candidates_is_fine(repo):
+    assert await check(repo) == CodeChecks(kept=[], dropped=[])
+
+
+@pytest.mark.anyio
+async def test_logs_name_the_place_and_reason_but_not_the_text(repo, caplog):
+    caplog.set_level("INFO", logger="reviewer.nodes.validate")
+
+    await check(repo, llm("app.py\x1b[2J", 15, "SECRET_EVIDENCE", message="SECRET_MESSAGE"))
+
+    assert "dropped 'app.py\\x1b[2J':15: file is not a changed file in this PR" in caplog.text
+    assert "code checks: 0 kept, 1 dropped" in caplog.text
+    assert "SECRET" not in caplog.text and "\x1b" not in caplog.text

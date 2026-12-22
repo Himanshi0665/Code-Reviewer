@@ -9,14 +9,17 @@
 - **Done:** Sub-phase 5.1 (swappable LLM)
 - **Done:** Sub-phase 5.2 (investigate prompt, approved by you)
 - **Done:** Sub-phase 5.3 (node: investigate)
-- **Next:** Sub-phase 5.4 (validate: code checks)
+- **Done:** Sub-phase 5.4 (validate: code checks)
+- **Next:** Sub-phase 5.5 (validate: LLM check)
 
 ## Open questions
 - **ANSWERED in 5.3: tool definitions vs Groq's 8K tokens/min, and numbered lines for read_code** (see
   Decisions 5.3). Measured per round in Sub-phase 5.3.
-- **5.4: de-duplicate LLM findings against static findings.** On PR #1 the model reported B608's line
-  (`shop/catalog.py:55`, security) again, even though the prompt says to skip the listed static findings. 5.4's
-  planned duplicate check (same file and line, against static findings) removes it.
+- **ANSWERED in 5.4: PR #1's repeated B608 is removed** by the duplicate check (see Decisions 5.4).
+- **5.6 MUST keep the dropped findings and their reasons (your instruction, 5.4)** somewhere the 7.5 error
+  analysis can use them (e.g. a state key, or the run's debug output saved to a file). Today `check_findings`
+  only returns them (`CodeChecks.dropped`, each a `Dropped(finding, reason)`) and logs `file:line: reason` at
+  INFO. 5.5's LLM check adds its own reasons to the same list.
 - **5.6 MUST remove `repo_dir` from the first message (approved by you after 5.3).** The model no longer passes
   `repo_dir` (the node fills it in), so the key only costs a few tokens and could make the model add it to tool
   arguments (harmless: extra keys are dropped). In 5.6: drop it from `investigate_user_message` and update the
@@ -26,12 +29,8 @@
   tool calls stay in the conversation while only `report_findings` is offered. No demo PR reached the last round
   on Groq either (tested with the fake LLM only). Check on Gemini in 5.6; if it refuses, keep all tools on the
   last round and rely on the "Last round" message.
-- **5.4 MUST accept a missing_test on a def line outside the diff.** The approved prompt says: *"For missing_test,
-  use the line of the function's def, even if that line is not in the changed lines."* For a **new** function (like
-  PR #3's `round_to_nickel`) the def is changed anyway. For a **changed** existing function, the def line is usually
-  not in the diff, and a plain "line is in the diff" check would reject a correct finding. So, for missing_test
-  only, 5.4 must accept the def line of a function that contains changed lines (e.g. with
-  `get_changed_functions`).
+- **ANSWERED in 5.4: a missing_test on a def line outside the diff is accepted** when it is the def of a function
+  that contains changed lines (see Decisions 5.4).
 - **5.3 / Phase 7: the free-tier limits are tight (read live in 5.1, as asked).**
   - **Groq, from our account's response headers** (`openai/gpt-oss-120b`, 2026-12-23):
     `x-ratelimit-limit-requests: 100` and `x-ratelimit-limit-tokens: 8000`. Groq's docs: the requests header
@@ -583,6 +582,30 @@
   - **Demo:** `python -m reviewer.nodes.investigate owner/repo N` runs steps 1-3 of the graph, then investigate,
     and prints the candidate findings, LLM calls, cache hits and tokens. It checks `ALLOWED_REPOS` first.
 
+- **5.4, validate code checks (plan approved):** `reviewer/nodes/validate.py`,
+  `async check_findings(state, analysis) -> CodeChecks(kept, dropped)`; the graph node comes in 5.6 (with 5.5).
+  Only the LLM's `candidate_findings` are checked; **static findings are not re-checked** (your answer 4), they are
+  only used for duplicates. Checks in order (the first failure is the drop reason):
+  1. **The file is a changed .py file of the PR** (`changed_lines` has lines for it).
+  2. **Evidence matches within +-2 lines** (your answer 1). Whitespace is collapsed and a copied `N| ` prefix is
+     removed. An evidence line matches if it equals a whole line, or is a fragment of **at least 10 characters**
+     of one. For multi-line evidence, every non-blank line must match a line of the window (the window grows by
+     the evidence's extra lines). A line past the end of the file is dropped ("cannot be read").
+  3. **The finding moves to the nearest matching line** (earlier one on a tie), and the diff check runs on that
+     line (your answer 2). The line must be a changed line, **or, for missing_test only, the def line of a
+     function that contains changed lines**: `get_changed_functions` gives the function (its `start_line`
+     includes decorators), and the line must read `def name(` / `async def name(`. A decorator line, the def of
+     an unchanged function, or a def line for another category is dropped.
+  4. **Duplicates (your answer 3): same file and category, lines within +-2, after the move.** A static finding
+     always wins ("duplicate of bandit B608 at shop/catalog.py:55"). Between LLM findings, the most severe is
+     kept (then the earlier). One multi-line statement (e.g. `row = conn.execute(` on 54 and the f-string on 55)
+     counts once. Another category at the same place is kept.
+  - A refused read only drops that finding; `MCPConnectionError` stops the review. A file our tools cannot parse
+    makes the def-line rule fail (no functions), so such a missing_test is dropped.
+  - Logs: `dropped 'file':line: reason` (file with `%r`, it comes from the model) and a count; never the message
+    or evidence. A dropped finding that was moved is recorded at its new line (what the duplicate check compared).
+  - Demo: `python -m reviewer.nodes.validate owner/repo N` (steps 1-4, LLM replies from the cache, then the checks).
+
 ## Known limitations
 - **Gemini's OpenAI layer is beta (5.1).** Google: *"Support for the OpenAI libraries is still in beta"*. The thought
   signature (above) is one example of a difference from plain OpenAI. Groq is the safer default.
@@ -645,6 +668,35 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 5.4: Validate, code checks (done)
+What works now:
+- **`reviewer/nodes/validate.py`** (design under Decisions 5.4). No LLM.
+- **Done when: tests show fake or wrong-line findings get removed.** `tests/test_validate.py` (20, the real analysis
+  server in memory on demo PR #1's files and a small repo):
+  - **removed:** a file not in the PR; made-up evidence; evidence 3 lines away; evidence on an unchanged line;
+    a line past the end of the file; a too-short fragment; one line of multi-line evidence wrong;
+  - **moved and kept:** a line 2 off (to the evidence line); whitespace differences, a copied `N| ` prefix and a
+    10+ character fragment still match; nearest line wins, earlier on a tie;
+  - **missing_test:** kept on a decorated def outside the diff; dropped on the decorator line, on an unchanged
+    function's def, on a def line with another category, and in an unparsable file;
+  - **duplicates:** PR #1's real B608 repeat; neighbouring lines of one statement (54 and 55); found after a line
+    move; another category at the same place is kept; LLM duplicates keep the most severe;
+  - a lost server stops the review; no candidates is fine; logs name the place and reason but no text, and a
+    hostile file name is escaped.
+- **Live (no LLM calls: the 5.3 replies came from the cache):**
+
+  | PR | Static | LLM candidates | Kept | Dropped |
+  |---|---|---|---|---|
+  | #1 | 1 (B608) | 1 | 0 | `shop/catalog.py:55` security: duplicate of bandit B608 at shop/catalog.py:55 |
+  | #2 | 0 | 1 | 1 (`shop/orders.py:68` error_handling) | none |
+  | #3 | 0 | 1 | 1 (`shop/pricing.py:24` missing_test) | none |
+
+  So all 3 planted bugs survive (PR #1's through the static B608).
+- **Break-checks** (each made tests fail, then restored): window 3; no file check; no diff check; no line move;
+  def text not required; no 10-character minimum; no static duplicate check; exact-line duplicates only; no
+  `N| ` prefix removal.
+- **774 passed** in the full suite; ruff and bandit clean.
 
 ## Sub-phase 5.3: Node investigate (done)
 What works now:
@@ -1692,7 +1744,6 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 5.4: validate, code checks (no LLM): the file exists, the line is in the diff (except a missing_test on
-  the def line of a changed function), the evidence matches the line (+-2 lines), and duplicates are removed,
-  including against static findings (PR #1's repeated B608). Done when tests show fake or wrong-line findings are
-  removed.
+- Sub-phase 5.5: validate, LLM check: **one batched** LLM call that judges all remaining findings; drop the rejected
+  ones and record the reason (add them to the same dropped list as 5.4). Done when it works on the 3 demo PRs and
+  the dropped findings and reasons are visible in debug output.
