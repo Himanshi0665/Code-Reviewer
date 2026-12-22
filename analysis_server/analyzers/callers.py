@@ -8,6 +8,7 @@ method called total.
 import ast
 import keyword
 import logging
+import time
 from pathlib import Path
 
 from analysis_server.analyzers.functions import collect_functions, innermost
@@ -18,6 +19,7 @@ from analysis_server.schemas import Caller, FindCallersResult, ScanFileError
 
 logger = logging.getLogger(__name__)
 
+SCAN_TIME_LIMIT = 30  # seconds; a walk cannot be cancelled from outside, so it stops itself
 MAX_FILES = 2000  # the scan stops here and sets truncated=True
 
 
@@ -40,7 +42,13 @@ def find_callers(workspace: Path, repo_dir: str, function_name: str) -> FindCall
     errors: list[ScanFileError] = []
     scanned = 0
     truncated = False
+    deadline = time.monotonic() + SCAN_TIME_LIMIT
     for path in python_files(repo):
+        if time.monotonic() > deadline:
+            raise AnalysisError(
+                f"find_callers stopped after {SCAN_TIME_LIMIT}s ({scanned} files scanned); "
+                "the repository is too large to search in time"
+            )
         if scanned == MAX_FILES:
             truncated = True
             break

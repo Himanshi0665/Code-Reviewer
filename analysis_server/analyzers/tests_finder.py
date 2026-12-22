@@ -9,6 +9,7 @@ the function rather than testing it anyway.
 import ast
 import keyword
 import logging
+import time
 from pathlib import Path, PurePosixPath
 
 from analysis_server.analyzers.functions import collect_functions, innermost
@@ -19,6 +20,7 @@ from analysis_server.schemas import FindTestsResult, ScanFileError, TestReferenc
 
 logger = logging.getLogger(__name__)
 
+SCAN_TIME_LIMIT = 30  # seconds; a walk cannot be cancelled from outside, so it stops itself
 MAX_FILES = 2000  # most test files scanned; then the scan stops and sets truncated=True
 TEST_DIR_NAMES = frozenset({"tests", "test"})  # spec: tests/; test/ added (approved in 1.6)
 
@@ -42,7 +44,13 @@ def find_tests_for(workspace: Path, repo_dir: str, function_name: str) -> FindTe
     errors: list[ScanFileError] = []
     scanned = 0
     truncated = False
+    deadline = time.monotonic() + SCAN_TIME_LIMIT
     for path in python_files(repo):
+        if time.monotonic() > deadline:
+            raise AnalysisError(
+                f"find_tests_for stopped after {SCAN_TIME_LIMIT}s ({scanned} files scanned); "
+                "the repository is too large to search in time"
+            )
         relative = path.relative_to(repo).as_posix()
         if not is_test_file(relative):
             continue

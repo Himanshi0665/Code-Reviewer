@@ -3,8 +3,8 @@
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
-- **Done:** Sub-phases 2.1–2.2 (MCP server with all 6 tools)
-- **Next:** Sub-phase 2.3 (errors and limits)
+- **Done:** Sub-phases 2.1–2.3 (MCP server with all 6 tools, errors and limits)
+- **Next:** Sub-phase 2.4 (server tests)
 
 ## Open questions
 - None.
@@ -63,6 +63,40 @@
 - **2.2, wrappers:** every tool calls `_run(analyzer, *args)`, which passes the workspace and turns
   `AnalysisError` into `ToolError` (`read_code` refactored to use it; behavior unchanged). Schemas add only
   simple checks (`files`/`lines` at least 1 item, line numbers >= 1); all max-length limits wait for 2.3.
+- **2.3, limits (approved numbers):**
+
+  | Limit | Value | When exceeded |
+  |---|---|---|
+  | `files` per call | 50 | schema rejects the call (analyzer never runs) |
+  | `lines` per call | 2000 | schema rejects |
+  | `repo_dir` / `file` / each file path | 1000 characters | schema rejects |
+  | `function_name` | 200 characters | schema rejects |
+  | bandit issues | **40** (`MAX_SECURITY_ISSUES`) | cut, most important first; `truncated=true` |
+  | other lists (ruff issues, callers, references, `errors`) | 100 (`MAX_RESULTS`) | cut; `truncated=true` |
+  | result JSON | 40,000 characters (`MAX_OUTPUT_CHARS`, about 10k tokens) | **clean error** with a hint |
+  | repo walk (`find_callers`, `find_tests_for`) | 30 s (`SCAN_TIME_LIMIT`) | **clean error** |
+  | bandit / ruff subprocess | 60 s (from 1.2 / 1.3) | clean error |
+
+- **2.3, why bandit is cut at 40, not 100 (measured):** a bandit issue carries a 3-line code snippet; with
+  120-character lines one issue is at most **621** characters of JSON (ruff: at most **186**). 100 bandit
+  issues = 62,100 > 40,000, so a normal scan would fail the size guard. 40 x 621 = 24,840, plus up to 50
+  file errors x ~150 = 7,500, gives **32,340** (still about 36,000 with 150-character lines). Ruff: 100 x 186
+  = 18,600 + 7,500 = 26,100. A test runs bandit and ruff on that worst-case file and checks both fit.
+- **2.3, most important first:** bandit issues are sorted by severity, then confidence (high, medium, low,
+  undefined), then file and line, **before** the cut, so a HIGH issue is never dropped for LOW ones (tested).
+  Other lists keep their file/line order. Cuts happen in the server layer (`_run` + a per-tool `limit`);
+  the analyzers stay plain Python. `SecurityScanResult` and `LintResult` got `truncated` (default `false`);
+  `truncated` in `FindCallersResult` / `FindTestsResult` now also means "a list was cut".
+  `has_tests` is decided by the analyzer before the cut, so it stays right (tested).
+- **2.3, why a walk timeout is an error, not a partial result:** a partial `find_tests_for` could give a
+  false `has_tests=false` (the test file that calls the function may not have been reached yet), which would
+  become a wrong `missing_test` finding. An error is honest; it is also consistent with bandit and ruff. The
+  walk checks the clock itself before each file, because a running thread cannot be cancelled from outside.
+- **2.3, why a too-large result is an error, not a cut:** cutting `read_code` content would show the LLM
+  half a line. The error tells it what to do instead (smaller line range, fewer files).
+- **2.3, consistent errors:** every failure is `isError: true`, one text block, no `structuredContent`, no
+  traceback, no resolved path: our `ToolError` ("Error executing tool X: <message>"), schema rejections (the
+  SDK's pydantic message) and unexpected crashes ("Error executing tool X" only). Tested for all 6 tools.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -82,9 +116,44 @@
 - **MCP server: at most 40 sync tool calls run at once.** That is anyio's default worker-thread limit
   (`current_default_thread_limiter().total_tokens == 40`); a 41st call at the same time waits for a free
   thread. Fine for one reviewer; limits are reviewed in 2.3.
+- **Size guard vs very long lines:** a scan of files with lines much longer than ~150 characters can
+  still exceed 40,000 characters even after the cut to 40 bandit issues; it then fails with "Result is too
+  large ...; scan fewer files per call". Very long lines (e.g. minified code) are also unreadable with
+  `read_code` in 200-line ranges; a smaller line range works.
+- **Schema error messages are multi-line pydantic text** that repeat the bad input value; the input
+  length limits keep them short.
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 2.3: Errors and limits (done)
+What works now:
+- `analysis_server/server.py`: the limits above. Input limits are in the shared parameter types
+  (`RepoDir`, `RepoFile`, `PyFiles`, `FunctionName`, `lines`). `_run(analyzer, *args, too_large=..., limit=...)`
+  calls the analyzer, turns `AnalysisError` into `ToolError`, applies the tool's result limit
+  (`_limit_security` sorts then cuts; `_limit_lists(...)` cuts named lists), then refuses results over
+  `MAX_OUTPUT_CHARS`. Tool descriptions mention the result limits.
+- `analysis_server/analyzers/callers.py`, `tests_finder.py`: `SCAN_TIME_LIMIT = 30` s, checked before each
+  walked file; raises `AnalysisError("<tool> stopped after 30s (N files scanned); the repository is too
+  large to search in time")`.
+- `analysis_server/schemas.py`: `truncated: bool = False` on `SecurityScanResult` and `LintResult`;
+  updated `truncated` descriptions on `FindCallersResult` / `FindTestsResult`.
+- `tests/test_limits.py`: 70 tests through the MCP layer (in-memory `Client`):
+  - bad paths for **all 6 tools** (`../outside`, `..`, empty, `.git`, absolute, symlink outside) and files
+    outside the repo -> clean errors, no resolved paths;
+  - missing files (the 4 file tools) and missing `repo_dir` (all 6);
+  - timeouts: bandit/ruff `TimeoutExpired` -> "timed out after 60s"; repo walks with a jumping clock
+    (patched in that module only) -> "stopped after 30s";
+  - huge outputs: 200 lines x 300 characters -> "Result is too large", a 50-line range still works; the
+    worst-case scan file fits after the cut (bandit 40, ruff 100); HIGH issue kept over 60 LOW ones;
+    150 callers -> 100; 150 import-only references + 1 call -> 100 kept, `has_tests=true`; 120 broken files
+    -> 100 errors;
+  - input limits (51 files, 2001 lines, 1001-character path, 201-character name) rejected before the
+    analyzer runs; inputs exactly at the limits accepted;
+  - an unexpected crash -> only "Error executing tool get_changed_functions".
+- Checked by breaking the code: no severity sort fails 1 test, bandit cut at 100 fails 2, no size guard 1,
+  no walk deadline 1, no `files` max length 1, `errors` lists not cut 1. All earlier tests still pass.
+- 385 tests total, 0 skipped. Ruff clean.
 
 ## Sub-phase 2.2: All 6 tools (done)
 What works now:
@@ -416,5 +485,5 @@ before file names) and its code is never run. Tests were checked by breaking the
 304 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 2.3: consistent error responses, max result counts, output size limits and timeouts for the
-  tools (including the max lengths of `files` and `lines` deferred from 2.2).
+- Sub-phase 2.4: server tests through an MCP client (in-process `Client(mcp)` is supported); bring the
+  2.1–2.3 smoke and limit tests together so every tool is tested through the MCP layer.
