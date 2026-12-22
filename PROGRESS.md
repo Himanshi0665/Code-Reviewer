@@ -3,8 +3,8 @@
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
-- **Done:** Sub-phases 2.1–2.4 (MCP server with all 6 tools, errors and limits, server tests)
-- **Next:** Sub-phase 2.5 (connect to Claude Code), the last of Phase 2
+- **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
+- **Next:** Phase 3, Sub-phase 3.1 (tokens and GitHub server options)
 
 ## Open questions
 - None.
@@ -135,6 +135,50 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 2.5: Connect to Claude Code (done)
+What works now:
+- **Registered with local scope** (in `~/.claude.json` for this project; nothing committed, no `.mcp.json`):
+  `claude mcp add code-analysis -s local -e WORKSPACE_DIR=C:/dev/Code-Reviewer/tests/fixtures -e LOG_LEVEL=INFO
+  -- C:\Users\Ruby\.local\bin\uv.exe --directory C:/dev/Code-Reviewer run python -m analysis_server.server`.
+  `claude mcp list` -> `code-analysis: ... - ✔ Connected`; `claude mcp get` -> Scope: Local config, both env vars.
+  `--directory` (approved addition) makes `uv run` use this project from any starting folder.
+- `claude` is not on PATH; the VS Code extension's bundled CLI was used
+  (`...\anthropic.claude-code-2.1.353-win32-x64\resources\native-binary\claude.exe`; path changes when the
+  extension updates; the registered server does not, it runs `uv.exe`).
+- **Gotcha found:** `-e` is variadic, so `claude mcp add -s local -e A=1 -e B=2 code-analysis -- ...` read the
+  name as an env var and failed (nothing registered). The name must come before `-e`. Documented.
+- **Permission prompts stay on:** `.claude/settings.json` unchanged (no allow list).
+- **Demo B (real):** `claude -p "...security scan and lint on db.py and client.py... whether find_user has
+  tests..." --allowedTools "mcp__code-analysis__*"`: 5 turns, 0 denials, ~20 s. Called `run_security_scan`,
+  `run_lint`, `find_tests_for`; reported B608 `db.py:8`, B113 `client.py:10`, F401 `client.py:3`, E722
+  `client.py:13`, `find_user` untested. All match the fixture README. Full answer in `docs/analysis_server.md`.
+- `docs/analysis_server.md`: tools and limits, env vars, registration for any machine, the claude.exe path
+  note, permission prompts, output sizes, 4 example questions (one real run), troubleshooting.
+- 401 tests pass (no code changed). Ruff not re-run (no Python changed).
+
+**Output size (measured, throwaway script in the scratchpad, in-memory MCP `Client`, worst-case inputs):**
+- **Claude Code reads `structuredContent`, serialized as compact JSON**, not the text block. Evidence from Demo B:
+  it received 757 characters for the security scan and 116 for `find_tests_for`. That equals the compact
+  JSON exactly; the pretty text blocks are 937 and 141 characters.
+- The MCP SDK's **text block is the same JSON pretty-printed (`indent=2`)**, while our guard measures
+  compact `model_dump_json()`. For Claude Code the guard is the exact cap: **every successful result is
+  <= 40,000 characters, under its 50,000 limit**.
+
+  | Worst case | Compact (Claude Code) | Pretty text block |
+  |---|---|---|
+  | `run_security_scan` 40 issues (150-char lines) + 49 errors, long paths | 39,507 | 44,080 |
+  | `find_tests_for` 100 refs + 100 errors | 38,003 | 45,634 |
+  | `read_code` 200 lines near the guard / quote-heavy | 38,298 / 38,699 | 38,323 / 38,724 |
+  | `find_callers` 100 callers + 100 errors | 37,590 | 45,217 |
+  | `run_lint` 100 issues + 49 errors | 34,484 | 43,177 |
+  | `get_changed_functions` one 2000-line function | 9,079 | 27,168 (3x) |
+  | `get_changed_functions` 2000 one-line functions | refused by guard (324,746) | 126-char error |
+  | schema errors (51 long names, 1001-char name) | n/a | 315 / 327 |
+
+- Non-ASCII is sent as raw characters (no `\uXXXX`), so it does not grow: 200 lines of `é` = 20,325.
+- No fix needed for 2.5. **Note for 3.5:** our own MCP client should read `structured_content` (compact,
+  guard-capped) rather than the pretty text block.
 
 ## Sub-phase 2.4: Server tests (done)
 Approach: audit what `test_server.py` and `test_limits.py` already covered through the MCP layer, then
@@ -527,7 +571,14 @@ the scanners (`--ignore-nosec`; ruff `--isolated`, `--ignore-noqa`, `--no-fix`, 
 before file names) and its code is never run. Tests were checked by breaking the code on purpose.
 304 tests passing, 0 skipped.
 
+## Phase 2 summary
+The 6 analyzers exposed as a read-only `MCPServer` over stdio (`analysis_server/server.py`), thin
+wrappers only. Configured only through environment variables (absolute `WORKSPACE_DIR`, `LOG_LEVEL`).
+Consistent clean errors (no tracebacks or resolved paths), input limits in the schema, result caps
+(bandit 40 most-severe-first, others 100), a 40,000-character size guard and timeouts. Tested through the
+MCP layer (in-memory and real stdio). Verified in MCP Inspector, then registered in Claude Code (local
+scope), where Claude answered questions about the sample project using the tools. 401 tests passing, 0 skipped.
+
 ## Next steps
-- Sub-phase 2.5: register the server in Claude Code; write `docs/analysis_server.md` (setup steps and
-  3–4 example questions). Clients must pass `WORKSPACE_DIR` (absolute) and may set `LOG_LEVEL` in the
-  server's environment (not in `.env`). Last sub-phase of Phase 2: ask the Phase 2 interview questions.
+- Sub-phase 3.1: explain the exact fine-grained permissions for both tokens; check the official GitHub
+  MCP server docs again (local vs remote) and ask for a choice; record it here.
