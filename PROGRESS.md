@@ -5,19 +5,20 @@
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
 - **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
-- **Done:** Sub-phases 4.1–4.4 (ReviewState and Finding; fetch_pr node and diff parser; checkout node;
-  static_scan node)
-- **Next:** Sub-phase 4.5 (graph and CLI)
+- **Done:** Sub-phases 4.1–4.5 (ReviewState and Finding; fetch_pr node and diff parser; checkout node;
+  static_scan node; graph and CLI)
+- **Next:** Sub-phase 4.6 (error handling; then the Phase 4 interview questions)
 
 ## Open questions
-- **4.5: start the analysis server only after checkout.** ANSWERED in 4.3 for the folder itself: `checkout()`
-  creates `WORKSPACE_DIR` (`mkdir(parents=True, exist_ok=True)`). The analysis server still refuses to start
-  if the folder is missing (2.1), so 4.5's graph/CLI must either run checkout before `open_servers()`, or
-  create the workspace folder itself first (`open_servers()` with the default `./workspace` failed in 4.2 for
-  this reason).
-- **4.5: how the GitHub client reaches the `fetch_pr` node.** In 4.2 it is a parameter
-  (`fetch_pr(state, github)`). 4.5 decides the LangGraph wiring (closure, or LangGraph's runtime context; check
-  the docs then).
+- **Phase 8: the GitHub server's own log lines on stderr (4.5, approved to leave as is).** Each CLI run shows
+  about 7 lines like `time=... level=INFO msg="starting server" ... readOnly=true`, mixed with our logs. The
+  findings on stdout are not affected. Revisit in Phase 8 if they clutter the demo (e.g. send the child's
+  stderr to a log file in `mcp_clients.py`).
+- **4.6: a `ConfigError` from `.env` is multi-line** (0.2's `"Invalid settings:\n  ALLOWED_REPOS: ..."`). The CLI
+  prints it on one line with the break shown as `\n`. 4.6 can improve the wording. Also noted: that message
+  repeats the bad `ALLOWED_REPOS` value (not a secret; 0.2's note says messages never include input values).
+- **ANSWERED in 4.5: how the clients reach the nodes, and the workspace before the analysis server** (see
+  Decisions 4.5).
 - **7.3: do correct low-severity lint findings that are not in `labels.yaml` count as false positives?** (from
   4.4) static_scan reports every ruff issue on a changed line (e.g. an unused import added by a PR). It can be
   correct and still not be a planted bug. 7.3 must decide whether such findings count against precision, or are
@@ -365,8 +366,41 @@
   - Findings are sorted by file, line, source and rule. Duplicates are not removed here (5.4).
   - Responses are checked with the server's published result models (`analysis_server.schemas`). The
     reviewer imports only those schemas from the server, and D3 forbids only the other direction.
+- **4.5, MCP clients reach the nodes through LangGraph's runtime context (approved):** `StateGraph(ReviewState,
+  context_schema=ReviewContext)`. `ReviewContext` is a frozen dataclass in `graph.py` holding `github`,
+  `analysis` and `workspace_dir`, passed with `ainvoke(..., context=...)`. Docs (graph-api, graph-api-nodes,
+  use-graph-api, 2026-12-22): *"Runtime context passes dependencies into nodes without putting them in graph
+  state (for example, model name or a database handle)"*. The docs say nothing on the two points below, so they
+  were **checked by experiment on langgraph 1.3.2**:
+  - the context is **not saved in checkpoints** (an unpicklable object in it ran fine with `InMemorySaver`, and
+    nothing of it was in the saved data);
+  - a **sync node runs in a worker thread** under `ainvoke` (and async nodes on the event loop's thread). So
+    checkout's git calls do not block the MCP sessions.
+
+  The node functions keep their signatures. `graph.py` has one small wrapper per node. Closures were rejected:
+  they mean rebuilding the graph for every run, and 6.1's checkpointer and resume fit one fixed graph better.
+- **4.5, workspace before the analysis server (approved):** `run_review()` resolves `WORKSPACE_DIR` (a relative
+  value, such as the default `./workspace`, is taken from the current folder) and creates it **before**
+  `open_servers()`. Checkout's own `mkdir` stays as a second layer.
+- **4.5, `ALLOWED_REPOS` enforced now (approved, ahead of 4.6):** the CLI refuses a repo not in the list (names
+  compared without case, as on GitHub) **before any server starts** (Security Model #2). An empty list refuses
+  everything. 4.6 adds the final wording and the rest of its cases.
+- **4.5, untrusted text is escaped before printing (approved, D14):** the PR title, author, file names,
+  messages, evidence and error details go through `cli.safe()`. Unicode control and format characters (`Cc`,
+  `Cf`: ANSI escapes, `\r`, bell, bidi overrides such as U+202E) become visible escapes (`\x1b`, `\u202e`).
+  Only newlines inside evidence are kept, and each evidence line gets a `> ` prefix. Our own fixed values
+  (category, severity, SHA, CI status) are printed as they are.
+- **4.5, Section 8 change (approved): `reviewer/__main__.py`** (3 lines, calls `cli.main()`), needed for
+  `python -m reviewer`.
+- **4.5, CLI behavior:** argparse from the standard library (no new dependency). Bad arguments (no `owner/`,
+  bad names, PR number below 1 or not a number) exit with code 2 before anything starts. Our known errors
+  (`ConfigError`, `MCPConnectionError`, `MCPToolError`, `FetchPRError`, `CheckoutError`, `StaticScanError`, not
+  allowed) print one escaped `Error: ...` line on stderr and exit with 1. Any other exception keeps its
+  traceback (a bug should not be hidden). Findings go to stdout, logs to stderr (`setup_logging("INFO")`).
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
-  in the plan first, or asked about during the build; never only reported at the end.
+  in the plan first, or asked about during the build; never only reported at the end. **Reminded in 4.5:**
+  this includes design choices the plan did not mention, such as a new import between our packages (4.4's
+  `analysis_server.schemas` import was only reported at the end; kept, approved after the fact).
 
 ## Known limitations
 - **Deleted-only changes are invisible (4.2, approved).** "Changed lines" are the new-file line numbers of
@@ -416,6 +450,55 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 4.5: Graph and CLI (done)
+What works now:
+- **`reviewer/graph.py`:** `ReviewContext`, `build_graph()` (START -> fetch_pr -> checkout -> static_scan -> END, no
+  checkpointer yet, 6.1) and `async run_review(settings, pr)`. `run_review` creates the workspace, starts both
+  servers, runs the graph, stops the servers, and returns the final state.
+- **`reviewer/cli.py`** and **`reviewer/__main__.py`:** `python -m reviewer review <owner/repo> <pr>` (design under
+  Decisions 4.5).
+- **Tests:**
+  - `tests/test_graph.py` (3):
+    - nodes run in order, each gets its own client or workspace from the context, and each sees the earlier
+      updates;
+    - **offline end to end:** real fetch_pr on PR #1's recorded responses, and real static_scan with the
+      in-memory analysis server on `tests/fixtures/demo_pr1`. Only checkout is replaced. It gives exactly
+      the B608 at `shop/catalog.py:55`;
+    - `run_review` creates a relative workspace (resolved against the current folder) before the servers start.
+  - `tests/test_cli.py` (36), with `run_review` replaced (nothing starts):
+    - the exact report with one finding, and with `none`;
+    - allowed names ignore case;
+    - 3 repos not in the list, and an empty list, are refused before `run_review` is called;
+    - 9 kinds of bad arguments exit with 2;
+    - 6 known errors are one line with exit code 1 and no traceback;
+    - an unexpected error is not hidden, and a bad `.env` value is a known error;
+    - `safe()` on 8 inputs (ANSI, screen clear, bell and `\r`, bidi, tab, newline, non-ASCII kept);
+    - a hostile title, author, file name, message and evidence print with no raw ESC or BEL;
+    - error text is escaped;
+    - `python -m reviewer review --help` in a subprocess.
+
+  Checked by breaking the code:
+  - no allow check fails 4 tests;
+  - the allow check moved after the run fails 4;
+  - `safe()` doing nothing fails 10;
+  - no workspace `mkdir` fails 1;
+  - static_scan wired before checkout fails 3.
+- **Live check (Done when), `uv run python -m reviewer review Himanshi0665/demo-repo 1`:**
+  ```
+  Himanshi0665/demo-repo PR #1: Add exact name lookup to the catalog
+  by Himanshi0665, head f9a83a2, CI success, 2 Python file(s) changed
+
+  Static findings (1):
+    shop/catalog.py:55  security/medium  bandit B608
+      B608 hardcoded_sql_expressions: Possible SQL injection vector through string-based query construction.
+      > f"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'"
+  ```
+  - PRs #2 and #3 print `Static findings: none` (CI success and failure).
+  - `review psf/requests 6963` prints `Error: psf/requests is not in ALLOWED_REPOS (add it to .env to review
+    it)` and exits with 1, with no server started.
+  - stderr held 0 token-like strings.
+- 615 tests total, 0 skipped. Ruff clean. Bandit: no issues in `graph.py`, `cli.py`, `__main__.py`.
 
 ## Sub-phase 4.4: Node static_scan (done)
 What works now:
@@ -1191,9 +1274,9 @@ standard-library shop app with tests and pinned-SHA Actions CI, green on main. I
 `reviewer/mcp_clients.py` drives both servers over stdio from Python. 414 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 4.5: `reviewer/graph.py` wiring fetch_pr -> checkout -> static_scan, and `reviewer/cli.py` with
-  `python -m reviewer review <owner/repo> <pr>` printing the findings. Done when the CLI prints the static
-  findings for demo PR #1. Decide there:
-  - how the two MCP clients and the workspace reach the nodes (open question 4.5; check LangGraph's docs);
-  - start the analysis server only once the workspace exists (open question 4.5);
-  - checkout is sync (git subprocess) inside an async graph.
+- Sub-phase 4.6: clear messages for: PR not found, repo not in `ALLOWED_REPOS` (already enforced in 4.5;
+  final wording and tests), no Python files changed, MCP server not reachable. Done when tests cover every
+  case. Then ask the Phase 4 interview questions. Notes:
+  - today a missing PR surfaces as `MCPToolError("pull_request_read failed: ...")` with GitHub's text;
+  - "no Python files changed" currently runs checkout and static_scan anyway (static_scan returns `[]`);
+  - see the open question on the multi-line `ConfigError`.
