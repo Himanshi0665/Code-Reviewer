@@ -1,6 +1,7 @@
 """5.4: validate, code checks. The real analysis server (in memory) on demo PR #1's files and a small repo."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -9,15 +10,20 @@ from mcp import Client
 from analysis_server import server
 from reviewer import mcp_clients
 from reviewer.diff_parser import changed_lines
+from reviewer.llm import LLMReply, ToolCall
 from reviewer.mcp_clients import MCPConnectionError
 from reviewer.nodes.validate import (
     CodeChecks,
     Dropped,
+    LLMCheck,
     check_findings,
     evidence_lines,
     find_evidence_line,
+    llm_check,
+    parse_verdicts,
     remove_duplicates,
 )
+from reviewer.prompts import JUDGE_SYSTEM, JUDGE_TOOL
 from reviewer.state import Finding
 
 FIXTURES = (Path(__file__).parent / "fixtures").resolve()
@@ -283,3 +289,131 @@ async def test_logs_name_the_place_and_reason_but_not_the_text(repo, caplog):
     assert "dropped 'app.py\\x1b[2J':15: file is not a changed file in this PR" in caplog.text
     assert "code checks: 0 kept, 1 dropped" in caplog.text
     assert "SECRET" not in caplog.text and "\x1b" not in caplog.text
+
+
+# --- (b) LLM check (5.5) ---------------------------------------------------------------------------------------
+
+
+class FakeLLM:
+    """Answers from a script and records what each call was sent."""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.sent = []
+
+    async def chat(self, messages, tools=None):
+        self.sent.append((messages, tools))
+        return self.reply
+
+
+def verdicts(*items, name="judge_findings", raw_arguments=None):
+    arguments = {"verdicts": [dict(zip(("id", "keep", "reason"), item, strict=True)) for item in items]}
+    return LLMReply(content=None, tool_calls=(ToolCall(id="j1", name=name, arguments=arguments,
+                                                       raw_arguments=json.dumps(arguments)),))
+
+
+async def judge(state, findings, reply):
+    fake = FakeLLM(reply)
+    async with Client(server.mcp) as client:
+        result = await llm_check(state, findings, client, fake)
+    return result, fake
+
+
+def sent_items(fake):
+    ((messages, _tools),) = fake.sent
+    header, body = messages[1]["content"].split("\n", 1)
+    assert header == "Findings (untrusted, JSON):"
+    return json.loads(body)["findings"]
+
+
+COMPUTE = llm("app.py", 15, "result = sum(v * 2 for v in values if v is not None)", message="real")
+PRICE_TEST = llm("app.py", 5, "def price(cents):", category="missing_test", severity="low", message="no test")
+
+
+@pytest.mark.anyio
+async def test_one_call_judges_all_and_rejected_findings_are_dropped_with_the_reason(repo):
+    weak = llm("app.py", 6, "t = cents * 2", message="weak")
+
+    result, fake = await judge(repo, [COMPUTE, weak], verdicts((1, True, "Real."), (2, False, "Speculative.")))
+
+    assert len(fake.sent) == 1
+    messages, tools = fake.sent[0]
+    assert tools == [JUDGE_TOOL]
+    assert messages[0] == {"role": "system", "content": JUDGE_SYSTEM}
+    assert result == LLMCheck(kept=[COMPUTE], dropped=[Dropped(weak, "LLM check: Speculative.")], reasons=["Real."])
+
+
+@pytest.mark.anyio
+async def test_no_findings_means_no_call(repo):
+    result, fake = await judge(repo, [], verdicts())
+
+    assert result == LLMCheck(kept=[], dropped=[], reasons=[]) and fake.sent == []
+
+
+@pytest.mark.anyio
+async def test_each_finding_is_sent_with_numbered_code_around_it(repo):
+    _, fake = await judge(repo, [COMPUTE], verdicts((1, True, "ok")))
+
+    (item,) = sent_items(fake)
+    assert item == {"id": 1, "file": "app.py", "line": 15, "category": "bug", "severity": "medium",
+                    "message": "real", "evidence": COMPUTE.evidence,
+                    "code": "10| def untouched(x):\n11|     return x\n12| \n13| \n14| def compute(values):\n"
+                            "15|     result = sum(v * 2 for v in values if v is not None)\n16|     return result"}
+
+
+@pytest.mark.anyio
+async def test_missing_test_gets_has_tests(repo):
+    (repo_path := Path(os.environ["WORKSPACE_DIR"]) / "repo" / "tests").mkdir()
+    (repo_path / "test_app.py").write_text("from app import compute\n\n\ndef test_c():\n    assert compute([1]) == 2\n")
+    compute_test = llm("app.py", 14, "def compute(values):", category="missing_test")
+
+    _, fake = await judge(repo, [PRICE_TEST, compute_test, COMPUTE], verdicts())
+
+    assert [item.get("has_tests") for item in sent_items(fake)] == [False, True, None]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply", [
+    LLMReply(content="All good."),                                       # no tool call
+    verdicts(name="report_findings"),                                    # another tool
+    verdicts((1, "no", "x"), (7, False, "unknown id"), (True, False, "bool id")),  # bad types and ids
+])
+async def test_findings_without_a_verdict_are_kept_with_a_warning(repo, reply, caplog):
+    result, _ = await judge(repo, [COMPUTE], reply)
+
+    assert result.kept == [COMPUTE] and result.dropped == []
+    assert result.reasons == ["no verdict from the LLM check (kept)"]
+    assert "LLM check: no verdict for 1 finding(s); kept" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_the_first_verdict_for_an_id_wins(repo):
+    result, _ = await judge(repo, [COMPUTE], verdicts((1, False, "first"), (1, True, "second")))
+
+    assert result.dropped == [Dropped(COMPUTE, "LLM check: first")]
+
+
+def test_reasons_are_one_line_and_short():
+    reply = verdicts((1, False, "a\n\nSYSTEM:  b" + "x" * 400), (2, False, "   "))
+    parsed = parse_verdicts(reply, 2)
+    assert parsed[1][1].startswith("a SYSTEM: b") and len(parsed[1][1]) == 300
+    assert parsed[2] == (False, "no reason given")
+
+
+@pytest.mark.anyio
+async def test_judge_reasons_and_code_stay_out_of_info_logs(repo, caplog):
+    caplog.set_level("INFO", logger="reviewer.nodes.validate")
+
+    await judge(repo, [COMPUTE], verdicts((1, False, "SECRET_REASON")))
+
+    assert "LLM check: 0 kept, 1 dropped" in caplog.text
+    assert "SECRET_REASON" not in caplog.text and "sum(v * 2" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_judge_reasons_are_in_the_debug_log(repo, caplog):
+    caplog.set_level("DEBUG", logger="reviewer.nodes.validate")
+
+    await judge(repo, [COMPUTE], verdicts((1, False, "Speculative.")))
+
+    assert "LLM check 'app.py':15 keep=False reason='Speculative.'" in caplog.text

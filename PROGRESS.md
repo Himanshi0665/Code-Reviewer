@@ -10,9 +10,23 @@
 - **Done:** Sub-phase 5.2 (investigate prompt, approved by you)
 - **Done:** Sub-phase 5.3 (node: investigate)
 - **Done:** Sub-phase 5.4 (validate: code checks)
-- **Next:** Sub-phase 5.5 (validate: LLM check)
+- **Done:** Sub-phase 5.5 (validate: LLM check)
+- **Next:** Sub-phase 5.6 (wire into graph and CLI)
 
 ## Open questions
+- **ANSWERED in 5.5: the judge rejected PR #2's planted bug** (`shop/orders.py:68`), reason *"Speculative about
+  required behavior; code alone doesn't prove missing error handling is a bug."* Root cause: the judge prompt did
+  not define the categories, so it judged "is missing error handling a bug?" by its own standard (and its +-5
+  lines did not show `load_order`, which wraps the same calls). **Fix (approved): the investigate prompt's 4
+  category lines were added to the judge prompt, word for word** (741 -> 987 characters, guard 1,000). After the
+  fix PR #2 is kept (see the 5.5 section).
+- **Phase 7 MUST guard against overfitting (your instruction, 5.5).** PRs #1-3 have now been used to tune the
+  prompts (5.2-5.5). So in Phase 7:
+  - create the new eval PRs in 7.1 **only after the prompts are final**;
+  - **never tune prompts on the new PRs**;
+  - **report PRs #1-3 separately** from the new PRs, which are the held-out set.
+- **Phase 7: measure precision and recall before and after the LLM check (your note, 5.5)**, to show what the
+  judge actually changes (e.g. which true findings it drops, like PR #2's, and which false ones it removes).
 - **ANSWERED in 5.3: tool definitions vs Groq's 8K tokens/min, and numbered lines for read_code** (see
   Decisions 5.3). Measured per round in Sub-phase 5.3.
 - **ANSWERED in 5.4: PR #1's repeated B608 is removed** by the duplicate check (see Decisions 5.4).
@@ -606,7 +620,31 @@
     or evidence. A dropped finding that was moved is recorded at its new line (what the duplicate check compared).
   - Demo: `python -m reviewer.nodes.validate owner/repo N` (steps 1-4, LLM replies from the cache, then the checks).
 
+- **5.5, validate LLM check (plan, prompt and tool text approved):** `llm_check(state, findings, analysis, llm)
+  -> LLMCheck(kept, dropped, reasons)` in `reviewer/nodes/validate.py`; `JUDGE_SYSTEM`, `JUDGE_TOOL`,
+  `judge_user_message()` in `reviewer/prompts.py`.
+  - **One call** (D9) for all LLM findings left after the code checks; **static findings are never judged** (your
+    answer 1); no findings, no call.
+  - Each finding goes as `id` (1, 2, ...), its 6 LLM fields, `"code"` (+-5 numbered lines around its line, read
+    with `read_code`) and, for missing_test only, `"has_tests"` (`get_changed_functions` for the function's name,
+    then `find_tests_for`; left out if either fails). All inside one JSON block (D14). Only `judge_findings` is
+    offered; `tool_choice` is not forced.
+  - Verdicts: `keep: false` -> `Dropped(finding, "LLM check: <reason>")`, added to the same dropped list as 5.4.
+    Ids outside 1..N, repeated ids (the first wins) and a non-boolean `keep` are ignored. **A finding with no
+    verdict, or a reply without `judge_findings`, is kept with a warning** (your answer 2). Reasons are made one
+    line, at most 300 characters ("no reason given" if empty).
+  - **"When unsure, reject." stays** (your answer 3).
+  - **Category lines (approved after the first live run):** the judge prompt starts with the same 4 category
+    lines as the investigate prompt (a test checks they are identical), and "it fits its category" no longer
+    lists the names. 987 characters (guard 1,000).
+  - Logs: counts at INFO; each verdict with its reason only at DEBUG (`%r`), since reasons can quote code.
+  - The `validate` demo now runs the LLM check too and prints kept findings with the judge's reason, and all
+    dropped findings (code checks and LLM check) with their reasons.
+
 ## Known limitations
+- **The judge is the same model that made the findings (your note, 5.5): self-agreement bias.** It may accept
+  its own model's mistakes too easily (and, as on PR #2, it can also be stricter than the finder). Phase 7 can
+  compare with the other provider as the judge.
 - **Gemini's OpenAI layer is beta (5.1).** Google: *"Support for the OpenAI libraries is still in beta"*. The thought
   signature (above) is one example of a difference from plain OpenAI. Groq is the safer default.
 - **Model names change often (5.1).** Groq shut down the Llama 3.x models in August 2026. Re-check both
@@ -668,6 +706,44 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 5.5: Validate, LLM check (done)
+What works now:
+- **`llm_check()`** (design under Decisions 5.5) and the judge prompt/tool, the approved text plus the approved
+  category lines (987 chars).
+- **First live run on Groq** (`openai/gpt-oss-120b`, 2026-12-23, the 741-character prompt without category
+  lines; investigate replies from the cache):
+
+  | PR | After code checks | LLM check calls | After LLM check | Judge's reason |
+  |---|---|---|---|---|
+  | #1 | 0 (B608 repeat dropped in 5.4) | 0 | 0 (B608 stays as a static finding) | none |
+  | #2 | 1 (`shop/orders.py:68` error_handling) | 1 | **0** | dropped: "Speculative about required behavior; code alone doesn't prove missing error handling is a bug." |
+  | #3 | 1 (`shop/pricing.py:24` missing_test) | 1 | 1 | kept: "Function round_to_nickel has non-trivial logic and no tests are present." |
+
+- **Extra live check (your answer 4, scratchpad script, not committed):** PR #3's real finding plus a made-up
+  weak one (`shop/pricing.py:26` bug: *"Division can return a float in Python 3, so round_to_nickel may return a
+  float"*, evidence `return (cents + 2) // 5 * 5`). Both passed the code checks. The judge kept the real one and
+  **dropped the weak one: "The expression uses integer floor division (//) which always returns an int, not a
+  float."** 1 call, 1,053 tokens.
+- **Problem found:** PR #2's planted bug was rejected (root cause and fix under Open questions).
+- **Re-run after the fix (category lines added; 3 calls):**
+
+  | Check | Result | Judge's reason |
+  |---|---|---|
+  | PR #2 `shop/orders.py:68` error_handling | **kept** | "The function reads files and parses JSON without any try/except, so read or parse errors will propagate instead of being wrapped in OrderFileError." |
+  | PR #3 `shop/pricing.py:24` missing_test | kept | "round_to_nickel's rounding logic is untested, which is a behavior worth testing" |
+  | made-up `shop/pricing.py:26` bug | **dropped** | "// floor division returns int, so no bug." (1,107 tokens with PR #3's real finding) |
+
+  So after both checks all 3 planted bugs survive (PR #1's as the static B608), and the weak finding is removed.
+- **Tests:** 11 new in `tests/test_validate.py` (one call for all, rejected findings dropped with the reason, no
+  call without findings, the +-5 numbered code, `has_tests` only for missing_test (true and false), no tool call /
+  another tool / bad ids and types kept with a warning, the first verdict wins, reasons one line and short,
+  reasons out of INFO logs and in the DEBUG log) and 9 in `tests/test_prompts.py` (size guard 800, exact rules,
+  tool shape, hostile text inside the JSON), plus 1 after the fix (the category lines are the same in both
+  prompts). **796 passed**; ruff and bandit clean.
+- **Break-checks** (each made a test fail, then restored): a call with no findings; a missing verdict drops; the
+  last verdict wins; no `has_tests`; no "LLM check:" prefix; reasons at INFO; any id accepted.
+- **Groq requests used on 2026-12-23:** about 25 of 100 (6 in 5.5).
 
 ## Sub-phase 5.4: Validate, code checks (done)
 What works now:
@@ -1744,6 +1820,7 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 5.5: validate, LLM check: **one batched** LLM call that judges all remaining findings; drop the rejected
-  ones and record the reason (add them to the same dropped list as 5.4). Done when it works on the 3 demo PRs and
-  the dropped findings and reasons are visible in debug output.
+- Sub-phase 5.6: wire steps 4-5 into the graph; the CLI groups findings by severity and shows the LLM call count
+  and total time. Also (recorded MUSTs): keep the dropped findings and reasons for 7.5, and remove `repo_dir`
+  from the first message; check the last round's report-only tools on Gemini. Done when the full run works on all
+  3 demo PRs with both Groq and Gemini. Then the Phase 5 interview questions.

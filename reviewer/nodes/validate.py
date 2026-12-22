@@ -1,4 +1,4 @@
-"""Validate, part (a): code checks on the LLM's candidate findings (5.4). No LLM.
+"""Validate: (a) code checks on the LLM's candidate findings (5.4, no LLM), and (b) one batched LLM check (5.5).
 
 Each candidate finding must pass, in this order (the first failure is the reason it is dropped):
 1. its file is one of the PR's changed .py files;
@@ -9,10 +9,17 @@ Each candidate finding must pass, in this order (the first failure is the reason
    or of a more severe LLM finding.
 
 Static findings are not checked here (they come from changed lines and their evidence is read from the file,
-4.4); they are only used for the duplicate check. The LLM check (5.5) and the graph node (5.6) come later.
+4.4); they are only used for the duplicate check.
+
+(b) llm_check (5.5): ONE LLM call (D9) judges all LLM findings that passed (a); static findings are never judged
+(approved). Each finding is sent with the code around it (+-5 numbered lines) and, for missing_test, has_tests
+from find_tests_for (the judge cannot call tools). No findings, no call. A finding the model rejects is dropped
+with "LLM check: <reason>", in the same dropped list as (a) (5.6 must keep that list). A finding with no verdict,
+or a reply with no judge_findings call, is kept with a warning (approved). The graph node comes in 5.6.
 
 Dropped findings are returned with a reason and logged as file:line + reason only (never message or evidence).
-The file name comes from the model, so it is logged with %r.
+The file name comes from the model, so it is logged with %r. The judge's reasons can quote code, so they are
+logged only at DEBUG (with %r); INFO gets counts.
 """
 
 import logging
@@ -22,7 +29,16 @@ from typing import Any
 
 from mcp import Client
 
+from reviewer.llm import LLM, LLMReply
 from reviewer.mcp_clients import MCPToolError, call_tool
+from reviewer.prompts import (
+    JUDGE_FINDINGS,
+    JUDGE_SYSTEM,
+    JUDGE_TOOL,
+    LLM_FIELDS,
+    judge_user_message,
+    number_lines,
+)
 from reviewer.state import Finding, ReviewState
 
 logger = logging.getLogger(__name__)
@@ -31,6 +47,10 @@ WINDOW = 2  # lines either side, for the evidence check and for duplicates (your
 MIN_FRAGMENT_CHARS = 10  # evidence shorter than this must equal a whole line
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 LINE_PREFIX = re.compile(r"^\s*\d+\|\s?")  # the "N| " the model sees in front of each code line (5.3)
+JUDGE_CONTEXT = 5  # lines either side sent to the judge (5.5)
+MAX_REASON_CHARS = 300
+LLM_CHECK = "LLM check: "
+NO_VERDICT = "no verdict from the LLM check (kept)"
 
 
 @dataclass(frozen=True)
@@ -43,6 +63,13 @@ class Dropped:
 class CodeChecks:
     kept: list[Finding]  # the LLM findings that passed, possibly moved to their evidence line
     dropped: list[Dropped]
+
+
+@dataclass(frozen=True)
+class LLMCheck:
+    kept: list[Finding]
+    dropped: list[Dropped]
+    reasons: list[str]  # the judge's reason for each kept finding, same order as kept (debug output)
 
 
 class _Fail(Exception):
@@ -170,11 +197,87 @@ async def check_findings(state: ReviewState, analysis: Client) -> CodeChecks:
     return CodeChecks(kept=kept, dropped=dropped)
 
 
-# --- live demo (5.4): `uv run python -m reviewer.nodes.validate owner/repo N` -------------------------------
+# --- (b) LLM check (5.5) ------------------------------------------------------------------------------------
+
+
+async def _judge_item(state: ReviewState, analysis: Client, number: int, finding: Finding) -> dict[str, Any]:
+    """One finding for the judge: its LLM fields, the numbered code around it, and has_tests for missing_test."""
+    repo_dir = state["repo_dir"]
+    item: dict[str, Any] = {"id": number, **finding.model_dump(include=set(LLM_FIELDS))}
+    try:
+        read = await call_tool(analysis, "read_code", {"repo_dir": repo_dir, "file": finding.file,
+                                                       "start_line": max(1, finding.line - JUDGE_CONTEXT),
+                                                       "end_line": finding.line + JUDGE_CONTEXT})
+        item["code"] = number_lines(read["start_line"], read["content"])
+    except MCPToolError:
+        item["code"] = ""
+    if finding.category == "missing_test":
+        try:
+            result = await call_tool(analysis, "get_changed_functions",
+                                     {"repo_dir": repo_dir, "file": finding.file, "lines": [finding.line]})
+            if result["functions"]:
+                tests = await call_tool(analysis, "find_tests_for",
+                                        {"repo_dir": repo_dir, "function_name": result["functions"][0]["name"]})
+                item["has_tests"] = tests["has_tests"]
+        except MCPToolError:
+            pass  # no has_tests: the judge decides from the code alone
+    return item
+
+
+def parse_verdicts(reply: LLMReply, count: int) -> dict[int, tuple[bool, str]]:
+    """id -> (keep, reason) from the judge_findings call. Ids outside 1..count, repeated ids (the first wins) and
+    items with a non-boolean keep are ignored."""
+    call = next((c for c in reply.tool_calls if c.name == JUDGE_FINDINGS), None)
+    items = call.arguments.get("verdicts") if call is not None and isinstance(call.arguments, dict) else None
+    if not isinstance(items, list):
+        logger.warning("LLM check: no judge_findings verdicts in the reply")
+        return {}
+    verdicts: dict[int, tuple[bool, str]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        number, keep, reason = item.get("id"), item.get("keep"), item.get("reason")
+        if (not isinstance(number, int) or isinstance(number, bool) or not 1 <= number <= count
+                or number in verdicts or not isinstance(keep, bool)):
+            continue
+        reason = " ".join(reason.split()) if isinstance(reason, str) else ""
+        verdicts[number] = (keep, reason[:MAX_REASON_CHARS] or "no reason given")
+    return verdicts
+
+
+async def llm_check(state: ReviewState, findings: list[Finding], analysis: Client, llm: LLM) -> LLMCheck:
+    """Judge the LLM findings that passed the code checks in one LLM call. LLMError and MCPConnectionError are not
+    caught (they stop the review)."""
+    if not findings:
+        return LLMCheck(kept=[], dropped=[], reasons=[])
+    items = [await _judge_item(state, analysis, n, f) for n, f in enumerate(findings, start=1)]
+    reply = await llm.chat([{"role": "system", "content": JUDGE_SYSTEM},
+                            {"role": "user", "content": judge_user_message(items)}], [JUDGE_TOOL])
+    verdicts = parse_verdicts(reply, len(findings))
+
+    kept: list[Finding] = []
+    reasons: list[str] = []
+    dropped: list[Dropped] = []
+    for number, finding in enumerate(findings, start=1):
+        keep, reason = verdicts.get(number, (True, NO_VERDICT))
+        logger.debug("LLM check %r:%d keep=%s reason=%r", finding.file, finding.line, keep, reason)
+        if keep:
+            kept.append(finding)
+            reasons.append(reason)
+        else:
+            dropped.append(Dropped(finding, LLM_CHECK + reason))
+    missing = len(findings) - len(verdicts)
+    if missing:
+        logger.warning("LLM check: no verdict for %d finding(s); kept", missing)
+    logger.info("LLM check: %d kept, %d dropped", len(kept), len(dropped))
+    return LLMCheck(kept=kept, dropped=dropped, reasons=reasons)
+
+
+# --- live demo (5.4, 5.5): `uv run python -m reviewer.nodes.validate owner/repo N` -------------------------------
 
 
 async def demo(repo: str, number: int) -> None:
-    """Steps 1-4 (the LLM replies come from the cache when unchanged), then the code checks."""
+    """Steps 1-4 (the LLM replies come from the cache when unchanged), the code checks, then the LLM check."""
     from reviewer.cli import check_allowed, parse_pr, safe
     from reviewer.config import load_settings
     from reviewer.graph import ReviewContext, build_graph
@@ -196,12 +299,15 @@ async def demo(repo: str, number: int) -> None:
             return
         state.update(await investigate(state, servers.analysis, llm, settings.max_agent_rounds))
         checks = await check_findings(state, servers.analysis)
+        judged = await llm_check(state, checks.kept, servers.analysis, llm)
 
     print(f"{pr.full_name}#{pr.number}: {len(state['static_findings'])} static, "
-          f"{len(state['candidate_findings'])} LLM candidate(s), {len(checks.kept)} kept")
-    for f in checks.kept:
+          f"{len(state['candidate_findings'])} LLM candidate(s), {len(checks.kept)} after code checks, "
+          f"{len(judged.kept)} after the LLM check")
+    for f, reason in zip(judged.kept, judged.reasons, strict=True):
         print(f"  kept     {safe(f.file)}:{f.line} {f.category}/{f.severity}: {safe(f.message)}")
-    for d in checks.dropped:
+        print(f"           judge: {safe(reason)}")
+    for d in [*checks.dropped, *judged.dropped]:
         print(f"  dropped  {safe(d.finding.file)}:{d.finding.line} {d.finding.category}: {safe(d.reason)}")
     print(f"LLM {llm.provider.name}: {llm.calls} call(s), {llm.cache_hits} cache hit(s)")
 
