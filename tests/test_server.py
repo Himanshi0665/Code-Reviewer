@@ -105,13 +105,18 @@ async def test_read_code_success_and_errors(workspace_env, monkeypatch):
     assert "secret" not in text
 
 
-def test_stdio_stdout_is_protocol_only_and_logs_go_to_stderr():
+def stdio_exchange(calls: list[tuple[str, dict]], **env_changes) -> tuple[list[bytes], str, subprocess.Popen]:
+    """Run the real server over stdio with raw JSON-RPC: initialize, then each tools/call (ids 2, 3, ...).
+
+    Waits for each response before the next call, then closes stdin. Returns every stdout line,
+    the whole stderr text and the finished process.
+    """
     process = subprocess.Popen(
         [sys.executable, "-m", "analysis_server.server"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=server_env(WORKSPACE_DIR=str(FIXTURES), LOG_LEVEL="DEBUG"),
+        env=server_env(WORKSPACE_DIR=str(FIXTURES), **env_changes),
     )
     lines: queue.Queue[bytes] = queue.Queue()
     reader = threading.Thread(target=lambda: [lines.put(line) for line in process.stdout], daemon=True)
@@ -121,23 +126,30 @@ def test_stdio_stdout_is_protocol_only_and_logs_go_to_stderr():
         process.stdin.write((json.dumps(message) + "\n").encode())
         process.stdin.flush()
 
+    received: list[bytes] = []
     try:
         send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {},
             "clientInfo": {"name": "test", "version": "0"}}})
-        first = lines.get(timeout=STARTUP_TIMEOUT)
+        received.append(lines.get(timeout=STARTUP_TIMEOUT))
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "read_code", "arguments": {"repo_dir": "sample_project", "file": "db.py"}}})
-        second = lines.get(timeout=STARTUP_TIMEOUT)
+        for request_id, (name, arguments) in enumerate(calls, start=2):
+            send({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {
+                "name": name, "arguments": arguments}})
+            received.append(lines.get(timeout=STARTUP_TIMEOUT))
         process.stdin.close()
         process.wait(timeout=STARTUP_TIMEOUT)
     finally:
         if process.poll() is None:
             process.kill()
     reader.join(timeout=5)
-    stdout = [first, second] + list(lines.queue)
-    stderr = process.stderr.read().decode()
+    return received + list(lines.queue), process.stderr.read().decode(), process
+
+
+def test_stdio_stdout_is_protocol_only_and_logs_go_to_stderr():
+    stdout, stderr, process = stdio_exchange(
+        [("read_code", {"repo_dir": "sample_project", "file": "db.py"})], LOG_LEVEL="DEBUG"
+    )
 
     # Every stdout line is a JSON-RPC message; nothing else is ever written there.
     messages = [json.loads(line) for line in stdout]
@@ -150,6 +162,29 @@ def test_stdio_stdout_is_protocol_only_and_logs_go_to_stderr():
     # Logs are on stderr, in our format, once each.
     assert "INFO __main__: Code Analysis server starting (stdio)" in stderr
     assert stderr.count("Code Analysis server starting") == 1
+    assert process.returncode == 0
+
+
+def test_stdio_scanners_work_end_to_end():
+    # bandit and ruff run as child processes of a real stdio server. Their output is captured
+    # (capture_output=True); as a second layer, the SDK's stdio transport diverts fd 1 to stderr while it
+    # runs, so even a stray write to stdout lands on stderr (checked by hand in 2.4, see PROGRESS.md).
+    stdout, _stderr, process = stdio_exchange([
+        ("run_security_scan", {"repo_dir": "sample_project", "files": ["db.py", "client.py"]}),
+        ("run_lint", {"repo_dir": "sample_project", "files": ["client.py", "db.py"]}),
+    ])
+
+    messages = [json.loads(line) for line in stdout]
+    assert all(m["jsonrpc"] == "2.0" for m in messages)
+    assert [m.get("id") for m in messages] == [1, 2, 3]
+    scan, lints = messages[1]["result"], messages[2]["result"]
+    assert scan["isError"] is False and lints["isError"] is False
+    assert {(i["file"], i["line"], i["test_id"]) for i in scan["structuredContent"]["issues"]} == {
+        ("db.py", 8, "B608"), ("client.py", 10, "B113")
+    }
+    assert {(i["file"], i["line"], i["code"]) for i in lints["structuredContent"]["issues"]} == {
+        ("client.py", 3, "F401"), ("client.py", 13, "E722")
+    }
     assert process.returncode == 0
 
 

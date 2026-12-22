@@ -3,8 +3,8 @@
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
-- **Done:** Sub-phases 2.1–2.3 (MCP server with all 6 tools, errors and limits)
-- **Next:** Sub-phase 2.4 (server tests)
+- **Done:** Sub-phases 2.1–2.4 (MCP server with all 6 tools, errors and limits, server tests)
+- **Next:** Sub-phase 2.5 (connect to Claude Code), the last of Phase 2
 
 ## Open questions
 - None.
@@ -97,6 +97,16 @@
 - **2.3, consistent errors:** every failure is `isError: true`, one text block, no `structuredContent`, no
   traceback, no resolved path: our `ToolError` ("Error executing tool X: <message>"), schema rejections (the
   SDK's pydantic message) and unexpected crashes ("Error executing tool X" only). Tested for all 6 tools.
+- **2.4, the MCP client checks output schemas itself:** in mcp 2.3.0, `Client.call_tool()` runs
+  `ClientSession.validate_tool_result()` on every non-error result, checking `structuredContent` against the
+  tool's published output schema (raises if it does not match). So every successful call in our tests also
+  checks the output schema; no separate schema test is needed.
+- **2.4, the SDK's stdio transport protects stdout (found by experiment):** while the server runs,
+  `mcp.server.stdio` moves the protocol to a private copy of fd 1 and points fd 1 at stderr
+  (`_open_stdout_diversion` -> `os.dup(2)`). A deliberate `os.write(1, ...)` inside `run_lint` landed on
+  **stderr**, and stdout stayed pure JSON-RPC. So a stray write during a tool call (ours or a child
+  process's) cannot corrupt the channel; a `print()` **before** `mcp.run()` still can (the 2.1 test catches
+  that). Our own layer stays: bandit/ruff use `capture_output=True`, and the "never `print()`" rule stands.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -125,6 +135,39 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 2.4: Server tests (done)
+Approach: audit what `test_server.py` and `test_limits.py` already covered through the MCP layer, then
+fill only the gaps (no rewrites, no duplicates).
+
+Coverage after 2.4 (every cell through MCP):
+
+| Tool | Sample project | Path errors | Timeout | Limits / cut | Own key behavior |
+|---|---|---|---|---|---|
+| `read_code` | yes | yes | n/a | size guard, 200 lines | yes |
+| `run_security_scan` | yes (also real stdio) | yes | yes | 40 cap, severity sort | syntax-error file -> `errors`, rest scanned (2.4) |
+| `run_lint` | yes (also real stdio) | yes | yes | 100 cap | syntax-error file -> `errors`, rest linted (2.4) |
+| `get_changed_functions` | yes | yes | n/a | input limits | syntax error -> error; nested/method/async fields (2.4) |
+| `find_callers` | yes | yes | yes | 100 cap | no callers; attribute call (2.4) |
+| `find_tests_for` | yes | yes | yes | has_tests before the cut | yes |
+
+Protocol: tool list and hints; error shape for all error kinds; unknown tool -> "Unknown tool: X" and a
+missing argument -> pydantic "Field required" (both clean `isError`, 2.4); text content equals
+`structuredContent` for all 6 tools (2.4); output schemas (automatic, see above); slow tool does not block;
+real stdio for `read_code` and (2.4) both scanners; bad startup config.
+
+What was added:
+- `tests/test_mcp_tools.py` (new): 15 tests, in-memory `Client(mcp)`: the 2.4 gaps above, plus a check
+  that the sample calls cover every listed tool.
+- `tests/test_server.py`: the raw JSON-RPC exchange moved into `stdio_exchange(calls, **env)` (the 2.1
+  test's assertions are unchanged, diffed line by line); new `test_stdio_scanners_work_end_to_end`
+  (bandit + ruff over a real stdio subprocess return the sample project's known issues).
+- Checked by breaking the code: `structured_output=False` on `find_callers` fails 3 tests. A deliberate
+  stdout leak in `run_lint` did **not** fail any test, which is how the SDK's fd 1 diversion was found
+  (see Decisions); the stdio scanner test is therefore an end-to-end check, not a leak detector.
+- One test expectation was wrong on the first run (my mistake): `subprocess` was used in the test file, so
+  ruff reports F821 (undefined `cmd`), not F401. Fixed the expectation.
+- 401 tests total, 0 skipped. Ruff clean.
 
 ## Sub-phase 2.3: Errors and limits (done)
 What works now:
@@ -485,5 +528,6 @@ before file names) and its code is never run. Tests were checked by breaking the
 304 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 2.4: server tests through an MCP client (in-process `Client(mcp)` is supported); bring the
-  2.1–2.3 smoke and limit tests together so every tool is tested through the MCP layer.
+- Sub-phase 2.5: register the server in Claude Code; write `docs/analysis_server.md` (setup steps and
+  3–4 example questions). Clients must pass `WORKSPACE_DIR` (absolute) and may set `LOG_LEVEL` in the
+  server's environment (not in `.env`). Last sub-phase of Phase 2: ask the Phase 2 interview questions.
