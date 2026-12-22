@@ -4,11 +4,29 @@
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
-- **Done:** Sub-phases 3.1–3.2 (tokens; GitHub's server v2.4.1 connected read-only with one tool)
-- **Next:** Sub-phase 3.3 (demo repo)
+- **Done:** Sub-phases 3.1–3.3 (tokens; GitHub's server v2.4.1 read-only; demo-repo on GitHub, CI green)
+- **Next:** Sub-phase 3.4 (first 3 planted-bug PRs)
 
 ## Open questions
-- **3.3 / 4.2: can our fine-grained read token read CI results?** GitHub's PAT docs list *"Using fine-grained
+- **3.4: confirm the CI answer through MCP.** REST settled it in 3.3 (see below). Still to check: call
+  `pull_request_read` `get_check_runs` on a demo-repo PR and see that it returns the `pytest` run.
+- **4.4: bandit B101 (`assert` used) in test files.** On demo-repo `main`, the 4 test files give 18 low-severity
+  B101 findings. They are normal for pytest, not bugs. Any PR that changes tests would produce them as static
+  findings. Decide in 4.4 (for example, drop B101 in test files, or leave it for validation).
+- **ANSWERED in 3.3 (REST level): can our fine-grained read token read CI results? Yes, for check runs.** On
+  demo-repo `main` (`99d120b`, workflow `tests`, success) with the public-only read token, compared with no
+  token, HTTP status and `total_count` only:
+
+  | Endpoint | Read token | No token |
+  |---|---|---|
+  | `GET /commits/{sha}/check-runs` | 200, 1 | 200, 1 |
+  | `GET /commits/{sha}/status` (combined) | 200, **0** | 200, 0 |
+  | `GET /actions/runs?head_sha={sha}` | 200, 1 | 200, 1 |
+
+  So for public repos, check runs **are** readable with our token. The docs' "Checks API not supported for
+  fine-grained PATs" does not block reading public check runs. **For fetch_pr (4.2): use `get_check_runs`,
+  not `get_status`**, because Actions reports check runs and the combined status stays empty. The Actions
+  workflow-runs fallback is not needed, but it also works. Original question, kept for history: GitHub's PAT docs list *"Using fine-grained
   personal access token to call the Checks API"* as not supported. GitHub Actions reports results as **check
   runs**, not commit statuses, so the GitHub MCP server's `pull_request_read` `get_check_runs` may fail with
   our token, and `get_status` (combined commit status) may be empty. **Test in 3.3**, once demo-repo has a CI
@@ -162,6 +180,16 @@
   pull_requests, repos, users). Lockdown mode is off: it would hide public PR content from non-push
   users, possibly the PR under review, and D14 already treats PR content as untrusted.
   `--enable-command-logging` stays off (default).
+- **3.3, running demo-repo code (approved):** demo-repo `main`'s tests were run locally **once**, in 3.3,
+  because it was our own clean code written in that session. **From 3.4 on, PR branches of demo-repo are
+  never run locally. Only CI on GitHub runs them (D15).** Locally they get only static analysis (bandit, ruff,
+  `ast`), the same as any reviewed repo.
+- **3.3, demo-repo CI:** GitHub Actions pinned to full commit SHAs with the version in a comment (approved):
+  `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1` (latest, 2026-07-20) and
+  `actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0` (latest, 2026-10-22, immutable
+  release). Both run on `node24`. Inputs checked in each action's `action.yml` at that SHA. Workflow:
+  `permissions: contents: read`, `persist-credentials: false`, Python 3.12, `pytest==9.2.0`,
+  `timeout-minutes: 10`. Job name `pytest` = the check run name.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -190,6 +218,31 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 3.3: Demo repo (done)
+What works now:
+- **`C:\dev\demo-repo`** (separate folder and git repo), pushed to **https://github.com/Himanshi0665/demo-repo**
+  (public). First commit `99d120b Add shop library with tests and CI`. Standard library only:
+  - `shop/catalog.py`: SQLite, parameterized queries only (add, get, search with `LIKE ?`, reduce stock).
+  - `shop/pricing.py`: `apply_discount`, `add_tax` (18%), `bulk_discount_percent`, in integer cents, with input checks.
+  - `shop/orders.py`: `Order`/`OrderLine`, subtotal/total, `save_order`/`load_order` (JSON), with errors wrapped in
+    `OrderFileError`.
+  - `shop/rates.py`: `fetch_rate` uses `http.client.HTTPSConnection` with `TIMEOUT_SECONDS = 5`, closes the
+    connection, and wraps errors in `RateError`. `convert`. `http.client` instead of `urllib.request.urlopen`,
+    because bandit flags every `urlopen` call (B310), which would make `main` not clean.
+  - `tests/`: 35 tests. `test_rates.py` replaces the connection, so tests never use the network.
+  - `.github/workflows/tests.yml` (see Decisions 3.3), `pyproject.toml` (`[tool.pytest]`, `pythonpath = ["."]`),
+    `requirements-dev.txt`, `.gitignore`, `README.md`. Nothing in demo-repo mentions planted bugs; labels go
+    in this repo's `evals/labels.yaml` (3.4).
+- **Local run (once, approved):** `uv run --no-project --python 3.12 --with pytest==9.2.0 python -m pytest` ->
+  **35 passed**.
+- **`main` is clean, checked with our own analyzers** (`run_security_scan` / `run_lint` with the server's
+  exact flags, workspace `C:\dev`, `repo_dir="demo-repo"`): app files **0 bandit, 0 ruff**. Test files
+  0 ruff and 18 bandit B101 (low; see Open questions, 4.4). So any finding in a later PR comes from that PR.
+- **CI green on main:** workflow `tests`, push event, `completed / success`
+  (https://github.com/Himanshi0665/demo-repo/actions/runs/51056726067), checked through the public API.
+- **Checks API question answered at the REST level** (see Open questions).
+- No code-reviewer code changed.
 
 ## Sub-phase 3.2: Connect the official server (done)
 What works now:
@@ -690,6 +743,6 @@ MCP layer (in-memory and real stdio). Verified in MCP Inspector, then registered
 scope), where Claude answered questions about the sample project using the tools. 401 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 3.3: in a separate folder, a small Python app with a few tests and a GitHub Actions workflow
-  running pytest; you push it to `Himanshi0665/demo-repo`; CI passes on main. Then use its first CI run
-  to settle the Checks API question (`get_check_runs` / `get_status` with our token vs the Actions runs API).
+- Sub-phase 3.4: 3 PRs on demo-repo: (1) a security bug, (2) missing error handling, (3) a new function
+  without tests, with failing CI in one of them. Record file, line and category for each planted bug in
+  `evals/labels.yaml`. PR branches are never run locally (D15). Confirm `get_check_runs` through MCP on one of them.
