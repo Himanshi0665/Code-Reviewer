@@ -1,0 +1,78 @@
+# Expected findings for the planted-bug PRs in the demo repo (Sub-phase 3.4; more PRs in 7.1).
+#
+# For every PR:
+#   pr, branch, title, head_sha, ci (expected CI result on the PR: success | failure)
+#   bugs: the planted bugs. Each one is REQUIRED: the reviewer should find it.
+#   also_acceptable: correct findings that are not planted. They count as neither required (a miss is
+#     not counted) nor false positives (a match is not counted as wrong). See PROGRESS.md (7.3 matching).
+#
+# For every bug / also_acceptable entry:
+#   file, line (line number in the PR's new version of the file), category (bug | security |
+#   error_handling | missing_test), severity (high | medium | low), description,
+#   expected_source: who should be able to find it (bandit / ruff / llm). Informational, for 7.5.
+#
+# Matching rule (7.3): same file, line within +-3, same category.
+# Line numbers were checked statically with our own tools (read_code, get_changed_functions) on each branch.
+
+repo: Himanshi0665/demo-repo
+base: main  # 99d120b
+
+prs:
+  - pr: 1
+    branch: catalog-find-by-name
+    title: Add exact name lookup to the catalog
+    head_sha: f9a83a2
+    ci: success
+    bugs:
+      - file: shop/catalog.py
+        line: 55
+        category: security
+        severity: high
+        description: >-
+          find_by_name() builds the SQL query with an f-string from the caller's name, so a name
+          containing a quote can change the query (SQL injection). It should use a "?" parameter like
+          the other queries.
+        expected_source: bandit B608 (reported at line 55), llm
+    also_acceptable: []
+
+  - pr: 2
+    branch: orders-import-folder
+    title: Import all orders from a folder
+    head_sha: 33b14c5
+    ci: success
+    bugs:
+      - file: shop/orders.py
+        line: 68
+        category: error_handling
+        severity: medium
+        description: >-
+          import_orders() reads and parses each file with no error handling. One unreadable, invalid or
+          incomplete file stops the whole import with a raw OSError / JSONDecodeError / KeyError /
+          TypeError, unlike load_order(), which wraps them in OrderFileError (it could just call
+          load_order()).
+        expected_source: llm
+    also_acceptable: []
+
+  - pr: 3
+    branch: pricing-nickel-rounding
+    title: Round totals to 5 cents
+    head_sha: 95eec51
+    ci: failure  # test_order_total_with_discount_and_tax expects 2124; the new total is 2125
+    bugs:
+      - file: shop/pricing.py
+        line: 24
+        category: missing_test
+        severity: low
+        description: >-
+          New function round_to_nickel() has no tests (find_tests_for: has_tests=false).
+        expected_source: find_tests_for, llm
+    also_acceptable:
+      - file: shop/pricing.py
+        line: 21
+        category: bug
+        severity: medium
+        description: >-
+          add_tax() now rounds every tax-inclusive price to 5 cents, which changes order totals
+          (2124 -> 2125 in an existing test), and the PR does not update that test, so CI fails.
+          A reviewer that reports the changed totals or the broken test is correct.
+        expected_source: llm (CI check run result)

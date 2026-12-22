@@ -4,16 +4,21 @@
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
-- **Done:** Sub-phases 3.1–3.3 (tokens; GitHub's server v2.4.1 read-only; demo-repo on GitHub, CI green)
-- **Next:** Sub-phase 3.4 (first 3 planted-bug PRs)
+- **Done:** Sub-phases 3.1–3.4 (tokens; GitHub's server read-only; demo-repo; 3 planted-bug PRs + labels)
+- **Next:** Sub-phase 3.5 (Python MCP client for both servers), the last of Phase 3
 
 ## Open questions
-- **3.4: confirm the CI answer through MCP.** REST settled it in 3.3 (see below). Still to check: call
-  `pull_request_read` `get_check_runs` on a demo-repo PR and see that it returns the `pytest` run.
+- **4.2 / 5.x: a check run tells us only *that* CI failed, not *why*.** `get_check_runs` returns name, status,
+  conclusion, times and a job link, but no failing test name or log (seen on PR #3). Reading logs would need
+  the `actions` toolset (another tool, and log text is untrusted, D14). Decide in 4.2/5.x whether
+  "CI failed" alone is enough. Do not add tools without asking.
 - **4.4: bandit B101 (`assert` used) in test files.** On demo-repo `main`, the 4 test files give 18 low-severity
   B101 findings. They are normal for pytest, not bugs. Any PR that changes tests would produce them as static
   findings. Decide in 4.4 (for example, drop B101 in test files, or leave it for validation).
-- **ANSWERED in 3.3 (REST level): can our fine-grained read token read CI results? Yes, for check runs.** On
+- **ANSWERED in 3.3 (REST), CONFIRMED in 3.4 (MCP): can our fine-grained read token read CI results? Yes,
+  for check runs.** 3.4: `claude -p` with `--allowedTools "mcp__github__pull_request_read"`, method
+  `get_check_runs` on demo-repo PR #3 -> no error, `total_count: 1`, `pytest` / `completed` / **`failure`**
+  (3 turns, 0 denials). Details from 3.3: On
   demo-repo `main` (`99d120b`, workflow `tests`, success) with the public-only read token, compared with no
   token, HTTP status and `total_count` only:
 
@@ -190,6 +195,17 @@
   release). Both run on `node24`. Inputs checked in each action's `action.yml` at that SHA. Workflow:
   `permissions: contents: read`, `persist-credentials: false`, Python 3.12, `pytest==9.2.0`,
   `timeout-minutes: 10`. Job name `pytest` = the check run name.
+- **3.4, labels format (`evals/labels.yaml`):** per PR `pr`, `branch`, `title`, `head_sha`, `ci`; per finding
+  `file`, `line` (new-file side), `category`, `severity`, `description`, `expected_source` (informational, for
+  7.5). Two lists per PR: **`bugs`** (planted, required) and **`also_acceptable`** (correct, not planted). The
+  YAML parser is decided in 7.2. PyYAML already parses the file, but only because another package pulls it
+  in; it is not one of our dependencies.
+- **3.4, 7.3 matching must treat `also_acceptable` entries as neither required nor false positives
+  (approved).** A finding that matches an `also_acceptable` entry (same file, line +-3, same category) is not
+  counted as a false positive. An `also_acceptable` entry nobody reports is not counted as a miss. Only
+  `bugs` count toward recall, and only findings that match neither list count against precision. First
+  case: PR #3's `add_tax` change (`pricing.py:21`, category `bug`), which changes totals and breaks an
+  existing test.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -218,6 +234,38 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 3.4: First 3 planted-bug PRs (done)
+What works now:
+- **3 open PRs on https://github.com/Himanshi0665/demo-repo**, each a branch from `main` (`99d120b`). Branches
+  were committed in `C:\dev\demo-repo` and pushed by you. You opened the PRs from pre-filled compare links.
+  Descriptions read like normal PRs and never hint at the bug.
+
+  | PR | Branch / head | Planted bug (required) | Category / severity | CI |
+  |---|---|---|---|---|
+  | #1 Add exact name lookup to the catalog | `catalog-find-by-name` `f9a83a2` | `shop/catalog.py:55`: f-string SQL in `find_by_name` | security / high | success |
+  | #2 Import all orders from a folder | `orders-import-folder` `33b14c5` | `shop/orders.py:68`: unprotected `json.loads` in `import_orders` | error_handling / medium | success |
+  | #3 Round totals to 5 cents | `pricing-nickel-rounding` `95eec51` | `shop/pricing.py:24`: `round_to_nickel` without tests | missing_test / low | **failure** |
+
+  PR #3 also acceptable: `shop/pricing.py:21` (`add_tax` now rounds to 5 cents, so totals change and
+  `test_order_total_with_discount_and_tax` breaks: 2124 -> 2125), category `bug`. PRs #1 and #2 each add one
+  happy-path test that misses the bug, and PR #3 adds none (approved).
+- **CI checked through the public API:** `pytest` check run success on #1 and #2, failure on #3, and `main`
+  still green. These match the expected `ci` values. PR #3's failure was predicted by reasoning, not by
+  running it (D15).
+- **D15 kept:** no PR branch was run locally. Lines were checked **statically** with our own tools on a
+  `git archive` export of each branch (scratchpad, not a checkout):
+  - #1: bandit **B608 at line 55** (severity medium, confidence medium), inside `find_by_name` (52–57)
+  - #2: bandit 0, ruff 0 (only the LLM can find it), line 68 inside `import_orders` (64–71)
+  - #3: `find_tests_for round_to_nickel` -> **`has_tests: false`**; `get_changed_functions` -> `add_tax` [21],
+    `round_to_nickel` [24–26]
+  - #1 and #2: `find_tests_for` -> `has_tests: true` (their happy-path tests)
+- **`evals/labels.yaml`** (new): repo, base, and the 3 PRs with `bugs` and `also_acceptable` (format under
+  Decisions 3.4). Checked that it parses.
+- **MCP check of CI** (see Open questions): `get_check_runs` on PR #3 -> `pytest` / `failure`.
+- Note: our severity label (high) for #1 differs from bandit's own (medium). Labels are our judgment;
+  bandit's severity is just one source.
+- No code-reviewer code changed.
 
 ## Sub-phase 3.3: Demo repo (done)
 What works now:
@@ -743,6 +791,8 @@ MCP layer (in-memory and real stdio). Verified in MCP Inspector, then registered
 scope), where Claude answered questions about the sample project using the tools. 401 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 3.4: 3 PRs on demo-repo: (1) a security bug, (2) missing error handling, (3) a new function
-  without tests, with failing CI in one of them. Record file, line and category for each planted bug in
-  `evals/labels.yaml`. PR branches are never run locally (D15). Confirm `get_check_runs` through MCP on one of them.
+- Sub-phase 3.5: `reviewer/mcp_clients.py` (check the docs for the right client library and ask). Both
+  servers over stdio (`StdioServerParameters(env=...)`: the child does not inherit our environment). Read
+  `structured_content`, not the pretty text block (2.5). A small script lists both servers' tools and prints
+  demo PR #1's changed files and bandit results from the sample project. Last sub-phase of Phase 3: ask the
+  Phase 3 interview questions.
