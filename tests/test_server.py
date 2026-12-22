@@ -1,4 +1,4 @@
-"""Smoke tests for the MCP server (2.1). The full MCP-level test suite comes in 2.4."""
+"""Smoke tests for the MCP server (2.1, 2.2). The full MCP-level test suite comes in 2.4."""
 
 import json
 import os
@@ -6,17 +6,22 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
+import anyio
 import pytest
 from mcp import Client
 from mcp.types import LATEST_PROTOCOL_VERSION
 
 from analysis_server import server
-from analysis_server.analyzers import code_reader
+from analysis_server.analyzers import code_reader, lint
 
 FIXTURES = (Path(__file__).parent / "fixtures").resolve()
 STARTUP_TIMEOUT = 30  # seconds
+TOOL_NAMES = {
+    "read_code", "run_security_scan", "run_lint", "get_changed_functions", "find_callers", "find_tests_for"
+}
 
 
 @pytest.fixture
@@ -37,15 +42,24 @@ def server_env(**changes) -> dict[str, str]:
 
 
 @pytest.mark.anyio
-async def test_lists_only_read_code_as_read_only():
+async def test_lists_the_six_tools_all_read_only():
     async with Client(server.mcp) as client:
-        tools = (await client.list_tools()).tools
+        tools = {t.name: t for t in (await client.list_tools()).tools}
 
-    (tool,) = tools
-    assert tool.name == "read_code"
-    assert tool.annotations.read_only_hint is True
-    assert tool.annotations.destructive_hint is False
-    assert tool.annotations.open_world_hint is False
+    assert set(tools) == TOOL_NAMES
+    for t in tools.values():
+        assert t.annotations.read_only_hint is True, t.name
+        assert t.annotations.destructive_hint is False, t.name
+        assert t.annotations.open_world_hint is False, t.name
+        assert t.description, t.name
+        assert t.output_schema, t.name
+        assert "repo_dir" in t.input_schema["required"], t.name
+
+    assert tools["run_lint"].input_schema["properties"]["files"]["minItems"] == 1
+    lines = tools["get_changed_functions"].input_schema["properties"]["lines"]
+    assert (lines["minItems"], lines["items"]["minimum"]) == (1, 1)
+
+    tool = tools["read_code"]
     schema = tool.input_schema
     assert schema["required"] == ["repo_dir", "file"]
     assert schema["properties"]["start_line"]["minimum"] == 1
@@ -163,3 +177,75 @@ def test_bad_startup_config_exits_with_code_1(changes, message):
     assert completed.returncode == 1
     assert completed.stdout == b""  # nothing on the protocol channel
     assert message in completed.stderr.decode()
+
+
+# --- 2.2: the five analyzer tools -------------------------------------------------------------------------
+
+
+async def call(client: Client, name: str, arguments: dict) -> dict:
+    result = await client.call_tool(name, {"repo_dir": "sample_project", **arguments})
+    assert result.is_error is False, [c.text for c in result.content]
+    return result.structured_content
+
+
+@pytest.mark.anyio
+async def test_each_new_tool_on_the_sample_project(workspace_env):
+    async with Client(server.mcp) as client:
+        scan = await call(client, "run_security_scan", {"files": ["db.py", "client.py"]})
+        lints = await call(client, "run_lint", {"files": ["client.py", "db.py"]})
+        changed = await call(client, "get_changed_functions", {"file": "pricing.py", "lines": [13, 14]})
+        callers_ = await call(client, "find_callers", {"function_name": "fetch_price"})
+        tested = await call(client, "find_tests_for", {"function_name": "apply_discount"})
+        untested = await call(client, "find_tests_for", {"function_name": "find_user"})
+
+    assert {(i["file"], i["line"], i["test_id"]) for i in scan["issues"]} == {
+        ("db.py", 8, "B608"), ("client.py", 10, "B113")
+    }
+    assert {(i["file"], i["line"], i["code"]) for i in lints["issues"]} == {
+        ("client.py", 3, "F401"), ("client.py", 13, "E722")
+    }
+    assert [(f["qualified_name"], f["changed_lines"]) for f in changed["functions"]] == [("final_price", [13, 14])]
+    assert [(c["file"], c["line"], c["caller_function"]) for c in callers_["callers"]] == [
+        ("pricing.py", 13, "final_price")
+    ]
+    assert tested["has_tests"] is True
+    assert untested["has_tests"] is False
+
+
+@pytest.mark.anyio
+async def test_new_tools_turn_analysis_errors_into_tool_errors(workspace_env):
+    async with Client(server.mcp) as client:
+        not_python = await client.call_tool("run_lint", {"repo_dir": "sample_project", "files": ["README.md"]})
+        bad_name = await client.call_tool("find_callers", {"repo_dir": "sample_project", "function_name": "a.b"})
+        empty = await client.call_tool("run_security_scan", {"repo_dir": "sample_project", "files": []})
+
+    assert not_python.is_error is True
+    assert "Only Python (.py) files can be scanned: 'README.md'" in not_python.content[0].text
+    assert bad_name.is_error is True
+    assert "plain Python name" in bad_name.content[0].text
+    assert empty.is_error is True  # rejected by the schema (minItems 1)
+
+
+@pytest.mark.anyio
+async def test_slow_tool_does_not_block_other_calls(workspace_env, monkeypatch):
+    # A sync tool runs in a worker thread (MCP SDK 2.x), so a long bandit/ruff run cannot block the server.
+    def slow_lint(*args, **kwargs):
+        time.sleep(2)
+        raise RuntimeError("never mind")
+
+    monkeypatch.setattr(lint, "run_lint", slow_lint)
+    finished: dict[str, float] = {}
+    async with Client(server.mcp) as client:
+        start = time.monotonic()
+
+        async def timed(name: str, arguments: dict) -> None:
+            await client.call_tool(name, {"repo_dir": "sample_project", **arguments})
+            finished[name] = time.monotonic() - start
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(timed, "run_lint", {"files": ["db.py"]})
+            await anyio.sleep(0.2)
+            group.start_soon(timed, "read_code", {"file": "db.py"})
+
+    assert finished["read_code"] < 1.5
+    assert finished["run_lint"] >= 2

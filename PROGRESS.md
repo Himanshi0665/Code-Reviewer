@@ -3,8 +3,8 @@
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
-- **Done:** Sub-phase 2.1 (minimal MCP server, `read_code` only)
-- **Next:** Sub-phase 2.2 (all 6 tools)
+- **Done:** Sub-phases 2.1–2.2 (MCP server with all 6 tools)
+- **Next:** Sub-phase 2.3 (errors and limits)
 
 ## Open questions
 - None.
@@ -55,6 +55,14 @@
   server's `main()`** (unlike 0.3's `setup_logging()`, which replaces only its own handler). `force=True`
   is needed because creating `MCPServer()` already calls `basicConfig()` with a Rich handler on stderr;
   without it our format would be ignored (a test checks this). No `print()` in the server.
+- **2.2, slow tools do not block the server (checked, no fix needed):** tools stay plain `def`. The MCP
+  SDK runs a sync tool in a worker thread: docs (servers/tools) "A plain `def` tool works too: the SDK runs
+  it in a thread so it never blocks the server"; installed code (`func_metadata.call_fn`) uses
+  `await anyio.to_thread.run_sync(...)`. **Measured over real stdio:** a tool blocking 3 s and a fast tool
+  called together finished at `{'fast': 0.33, 'slow': 3.0}` seconds. A test keeps this true.
+- **2.2, wrappers:** every tool calls `_run(analyzer, *args)`, which passes the workspace and turns
+  `AnalysisError` into `ToolError` (`read_code` refactored to use it; behavior unchanged). Schemas add only
+  simple checks (`files`/`lines` at least 1 item, line numbers >= 1); all max-length limits wait for 2.3.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -71,6 +79,35 @@
 - **`find_tests_for` matches by name only:** the name inside a string (e.g. `mock.patch("...")`) is
   not found; two functions with the same name in different modules cannot be told apart; it shows
   that a test refers to the function, not that the test is good.
+- **MCP server: at most 40 sync tool calls run at once.** That is anyio's default worker-thread limit
+  (`current_default_thread_limiter().total_tokens == 40`); a 41st call at the same time waits for a free
+  thread. Fine for one reviewer; limits are reviewed in 2.3.
+- **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
+  cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
+  60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 2.2: All 6 tools (done)
+What works now:
+- `analysis_server/server.py` exposes all 6 tools, each a thin wrapper, all with `readOnlyHint=true`,
+  `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`:
+  `read_code`, `run_security_scan(repo_dir, files)`, `run_lint(repo_dir, files)`,
+  `get_changed_functions(repo_dir, file, lines)`, `find_callers(repo_dir, function_name)`,
+  `find_tests_for(repo_dir, function_name)`. Each returns its Phase 1 result model as `structuredContent`.
+  Descriptions tell the LLM the limits (`.py` only, name-only matching, `# nosec`/`# noqa`/repo config
+  ignored, 2000-file limit and `truncated`, an import alone is not a test).
+- `tests/test_server.py`: 11 smoke tests. New in 2.2: the 6 tools are listed, all read-only, with schemas;
+  each new tool on the sample project; `AnalysisError` -> `is_error` for the new tools; a slow (2 s) tool
+  does not block a `read_code` call made at the same time. Checked by breaking the code: making `run_lint`
+  block the event loop (`async def` with a blocking call) fails 1 test, removing the `ToolError` conversion 2,
+  removing one tool's read-only hints 1. The 2.1 tests still pass.
+- **MCP Inspector 2.19.0 (CLI), real output on the sample project:** `tools/list` shows the 6 tools, all
+  `readOnlyHint=True`; `read_code` db.py 6-9 -> `find_user`; `run_security_scan` -> B113 `client.py:10`,
+  B608 `db.py:8`; `run_lint` -> F401 `client.py:3`, E722 `client.py:13`; `get_changed_functions` pricing.py
+  [1,7,13,14] -> `apply_discount` [7], `final_price` [13,14], outside [1]; `find_callers fetch_price` ->
+  `pricing.py:13` in `final_price`; `find_tests_for apply_discount` -> `has_tests=true` (import :1, calls :5,
+  :9); `find_user` -> `false`. All match the fixture README.
+- In the Inspector CLI, list arguments are JSON: `--tool-arg repo_dir=sample_project 'files=["db.py","client.py"]'`.
+- 315 tests total, 0 skipped. Ruff clean.
 
 ## Sub-phase 2.1: Minimal server (done)
 What works now:
@@ -379,5 +416,5 @@ before file names) and its code is never run. Tests were checked by breaking the
 304 tests passing, 0 skipped.
 
 ## Next steps
-- Sub-phase 2.2: wrap the other 5 analyzers as thin tools in `server.py`; check all 6 in MCP Inspector
-  on the sample project.
+- Sub-phase 2.3: consistent error responses, max result counts, output size limits and timeouts for the
+  tools (including the max lengths of `files` and `lines` deferred from 2.2).
