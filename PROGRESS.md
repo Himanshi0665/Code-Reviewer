@@ -4,10 +4,14 @@
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
-- **Done:** Sub-phases 3.1–3.4 (tokens; GitHub's server read-only; demo-repo; 3 planted-bug PRs + labels)
-- **Next:** Sub-phase 3.5 (Python MCP client for both servers), the last of Phase 3
+- **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
+- **Next:** Phase 4, Sub-phase 4.1 (state and Finding model)
 
 ## Open questions
+- **5.3: how are MCP tools connected to the LLM? (must be decided in 5.3).** 3.5 gives us raw MCP sessions
+  (`reviewer/mcp_clients.py`: `Servers`, `call_tool`, `tool_names`), not LLM tools. 5.3 must choose between
+  turning `list_tools()` schemas into the chosen LLM's tool format ourselves, or a library (re-check
+  `langchain.mcp` then; see Decisions 3.5 for why `langchain-mcp-adapters` was rejected).
 - **4.2 / 5.x: a check run tells us only *that* CI failed, not *why*.** `get_check_runs` returns name, status,
   conclusion, times and a job link, but no failing test name or log (seen on PR #3). Reading logs would need
   the `actions` toolset (another tool, and log text is untrusted, D14). Decide in 4.2/5.x whether
@@ -206,6 +210,39 @@
   `bugs` count toward recall, and only findings that match neither list count against precision. First
   case: PR #3's `add_tax` change (`pricing.py:21`, category `bug`), which changes totals and breaks an
   existing test.
+- **3.5, MCP client library: the MCP SDK's own `Client` (mcp 2.3.0), no new dependency (approved).**
+  **`langchain-mcp-adapters` was rejected:**
+  - its latest release (0.3.2, Aug 2026) requires `mcp>=1.24.0,<2.0.0`, which conflicts with our pinned
+    `mcp==2.3.0`;
+  - its GitHub repo was archived on 2026-09-17;
+  - LangChain's docs say it is replaced by `langchain.mcp`, which is beta and does not say which mcp version
+    it needs;
+  - by default it opens a new MCP session for every tool call, where we keep one session per server.
+
+  How tools reach the LLM is an open question for 5.3.
+- **3.5, `GITHUB_MCP_SERVER_PATH` (new setting, approved):** optional `Path | None` in `reviewer/config.py` and
+  `.env.example`. Like every key it is checked with `require()` only when used (when the GitHub server is
+  started), not at load (0.2). The value is machine-specific and lives in `.env`.
+- **3.5, client design:**
+  - One stdio session per server, kept open for the whole run (`open_servers()`). The analysis server is
+    started with `sys.executable -m analysis_server.server` (same venv, no `uv`), with `WORKSPACE_DIR`
+    resolved to absolute and `LOG_LEVEL=WARNING`. The GitHub server uses the same flags as 3.2, and its
+    `env` is only the token.
+  - The SDK passes a child only its allow-list (on Windows: PATH, SYSTEMROOT, TEMP, USERPROFILE, ...) plus
+    our `env`, so the token never reaches the analysis server.
+  - `call_tool()` returns `structured_content`. If there is none it parses the text as JSON (GitHub's
+    server, 3.2), and if that fails it returns the plain text. An error result raises `MCPToolError` with
+    the server's message. There is a 120 s read timeout per call.
+  - `StdioServerParameters` shows `env` (the token) in its repr, so they are never logged or printed.
+- **3.5, startup errors (found by experiment, then tested):**
+  - a missing binary raises `FileNotFoundError`;
+  - a server that exits at once (e.g. bad config) raises a nested `ExceptionGroup` around
+    `MCPError("Connection closed")`.
+
+  Only those (`OSError`, `MCPError`, or a group made only of them) become
+  `MCPConnectionError("Could not start the <name> MCP server")`, with the type logged and no command line or
+  token. Any other error propagates, so a bug is not hidden as "could not start". The first version caught
+  `Exception`; ruff's BLE001 led to this narrower check.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -234,6 +271,42 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 3.5: Python MCP client (done)
+What works now:
+- `reviewer/mcp_clients.py`: `analysis_server_params()`, `github_server_params()`, `open_analysis_server()`,
+  `open_servers()` -> `Servers(github, analysis)`, `call_tool()`, `tool_names()`, `MCPConnectionError`,
+  `MCPToolError`, plus the demo `main()` (design under Decisions 3.5).
+- `reviewer/config.py` / `.env.example`: `GITHUB_MCP_SERVER_PATH`. You added it to `.env`
+  (`C:/Users/Ruby/.local/github-mcp-server/2.4.1/github-mcp-server.exe`).
+- **Done-when demo (real), `uv run python -m reviewer.mcp_clients`, ~6 s:**
+  ```
+  GitHub server tools: pull_request_read
+  Code Analysis server tools: find_callers, find_tests_for, get_changed_functions, read_code, run_lint, run_security_scan
+
+  Himanshi0665/demo-repo PR #1: 2 changed files
+    shop/catalog.py  modified  +8 -0
+    tests/test_catalog.py  modified  +5 -1
+
+  Bandit on sample_project (db.py, client.py): 2 issues
+    client.py:10  B113  medium/low  Call to requests without timeout
+    db.py:8  B608  medium/low  Possible SQL injection vector through string-based query construction.
+  ```
+  stderr held 7 of the GitHub server's own log lines (`readOnly=true lockdownEnabled=false`) and **0
+  token-like strings** (checked by counting matches, without printing anything).
+- `tests/test_mcp_clients.py`: 13 offline tests:
+  - parameter builders (absolute workspace, exact GitHub args, only the expected env keys, missing setting
+    -> `ConfigError`);
+  - config checked before anything starts;
+  - `call_tool` against the in-memory analysis server: structured dict, and an error raised with the
+    server's message;
+  - the text-JSON and plain-text fallbacks (fake client);
+  - our analysis server over **real stdio** through `analysis_server_params`;
+  - a missing binary and a server that exits at once -> `MCPConnectionError`, with no token in the message.
+
+  `tests/test_config.py`: +1 (the new setting is checked only by `require()`). The GitHub server itself
+  is checked by the demo, not by unit tests (network and token).
+- 414 tests total, 0 skipped. Ruff clean.
 
 ## Sub-phase 3.4: First 3 planted-bug PRs (done)
 What works now:
@@ -790,9 +863,14 @@ Consistent clean errors (no tracebacks or resolved paths), input limits in the s
 MCP layer (in-memory and real stdio). Verified in MCP Inspector, then registered in Claude Code (local
 scope), where Claude answered questions about the sample project using the tools. 401 tests passing, 0 skipped.
 
+## Phase 3 summary
+Two fine-grained tokens: a public-only read token and a demo-repo-only PR-write token, both expiring
+2027-03-22. GitHub's official MCP server v2.4.1 runs locally as a checksum-verified binary, read-only, with
+one tool (`pull_request_read`). It is registered in Claude Code with local scope. demo-repo is a small
+standard-library shop app with tests and pinned-SHA Actions CI, green on main. It has 3 open planted-bug PRs
+(security, error_handling, missing_test with failing CI), labeled in `evals/labels.yaml` with
+`also_acceptable` entries. CI results are readable with our token (check runs, confirmed by REST and MCP).
+`reviewer/mcp_clients.py` drives both servers over stdio from Python. 414 tests passing, 0 skipped.
+
 ## Next steps
-- Sub-phase 3.5: `reviewer/mcp_clients.py` (check the docs for the right client library and ask). Both
-  servers over stdio (`StdioServerParameters(env=...)`: the child does not inherit our environment). Read
-  `structured_content`, not the pretty text block (2.5). A small script lists both servers' tools and prints
-  demo PR #1's changed files and bandit results from the sample project. Last sub-phase of Phase 3: ask the
-  Phase 3 interview questions.
+- Sub-phase 4.1: `reviewer/state.py` with a small state and the shared Finding model (Section 4.4).

@@ -21,6 +21,7 @@ def test_loads_with_no_keys_using_defaults():
     assert settings.github_read_token is None
     assert settings.github_write_token is None
     assert settings.allowed_repos == []
+    assert settings.github_mcp_server_path is None
     assert settings.llm_provider == "groq"
     assert settings.llm_model is None
     assert settings.llm_cache is True
@@ -112,6 +113,15 @@ def test_require_present_key_returns_value(monkeypatch):
     assert isinstance(token, SecretStr)  # stays wrapped until actually used
     assert token.get_secret_value() == "read-secret"
     assert settings.require("LLM_MODEL") == "some-model"
+
+
+def test_github_mcp_server_path_is_checked_only_when_required(monkeypatch):
+    settings = load_settings(env_file=None)  # loads fine without it
+    with pytest.raises(ConfigError, match="Missing required setting: GITHUB_MCP_SERVER_PATH"):
+        settings.require("GITHUB_MCP_SERVER_PATH")
+
+    monkeypatch.setenv("GITHUB_MCP_SERVER_PATH", "C:/tools/github-mcp-server.exe")
+    assert load_settings(env_file=None).require("GITHUB_MCP_SERVER_PATH") == Path("C:/tools/github-mcp-server.exe")
 
 
 def test_require_unknown_key():

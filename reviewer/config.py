@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     github_write_token: SecretStr | None = None
     # NoDecode: read "a/b,c/d" as plain text, not JSON; split_repos() splits it.
     allowed_repos: Annotated[list[str], NoDecode] = []
+    # Absolute path of GitHub's official MCP server binary (machine-specific; see docs/github_server.md).
+    github_mcp_server_path: Path | None = None
 
     # LLM
     llm_provider: Literal["groq", "gemini"] = "groq"
