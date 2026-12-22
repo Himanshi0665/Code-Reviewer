@@ -3,7 +3,8 @@
 ## Current status
 - **Done:** Phase 0 (Sub-phases 0.1–0.5)
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
-- **Next:** Phase 2, Sub-phase 2.1 (minimal MCP server)
+- **Done:** Sub-phase 2.1 (minimal MCP server, `read_code` only)
+- **Next:** Sub-phase 2.2 (all 6 tools)
 
 ## Open questions
 - None.
@@ -39,6 +40,21 @@
   (`tests/`, `test_*.py`, `*_test.py`) plus a folder named `test/` (singular), a small addition.**
   The 1.5 walk and parse helpers were **moved** (no logic change) to `analyzers/repo_files.py`
   (`python_files()`, `parse_file()`), used by both `find_callers` and `find_tests_for`.
+- **2.1, server (approved):** `MCPServer` (MCP SDK 2.x) over **stdio**; thin wrappers only, every tool
+  marked read-only. `AnalysisError` -> `ToolError` (our safe message); any other exception -> the SDK's
+  generic "Error executing tool ..." with details only in stderr. Inspector launched with
+  `npx @modelcontextprotocol/inspector@2.19.0` (pinned); `mcp[cli]` is **not** added.
+- **2.1, `WORKSPACE_DIR` at startup:** `main()` requires it to be set (no default), **absolute**, and a
+  folder; otherwise it logs a clear error to stderr and exits with code 1. Environment only, never `.env`.
+  Tools still call `get_workspace_dir()` (it re-resolves the same value on each call).
+- **2.1, `LOG_LEVEL` is a new server-only environment variable, not in Section 7** (default `INFO`; an
+  invalid value exits with code 1). **It must not go in `.env`:** `reviewer/config.py` uses
+  `extra="forbid"`, so an unknown key in `.env` makes the reviewer's config fail to load. MCP clients
+  set it in the server's environment instead.
+- **2.1, logging:** `logging.basicConfig(stream=sys.stderr, force=True, ...)` is used **only in the
+  server's `main()`** (unlike 0.3's `setup_logging()`, which replaces only its own handler). `force=True`
+  is needed because creating `MCPServer()` already calls `basicConfig()` with a Rich handler on stderr;
+  without it our format would be ignored (a test checks this). No `print()` in the server.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end.
 
@@ -55,6 +71,43 @@
 - **`find_tests_for` matches by name only:** the name inside a string (e.g. `mock.patch("...")`) is
   not found; two functions with the same name in different modules cannot be told apart; it shows
   that a test refers to the function, not that the test is good.
+
+## Sub-phase 2.1: Minimal server (done)
+What works now:
+- `analysis_server/server.py`: `mcp = MCPServer("code-analysis", instructions=...)` with one tool,
+  `read_code(repo_dir, file, start_line=1, end_line=None)` (schema: `start_line`/`end_line` >= 1, each
+  parameter described). Annotations: `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`,
+  `openWorldHint=false`. Returns `ReadCodeResult` as `structuredContent` (plus the same JSON as text).
+- Run: `WORKSPACE_DIR=<absolute path> uv run python -m analysis_server.server` (stdio). `main()` sets up
+  stderr logging, checks `LOG_LEVEL` and `WORKSPACE_DIR`, then `mcp.run()`. Closing stdin ends it (exit 0).
+- `tests/test_server.py`: 8 smoke tests (4 tests, one with 5 cases): tool list and hints (in-memory
+  `Client(mcp)`); success, `ToolError` message, schema rejection and a hidden unexpected error; a **real
+  stdio subprocess** sending raw JSON-RPC (every stdout line is JSON-RPC, our log line is on stderr, once);
+  bad startup config (missing, relative, not found, a file, bad `LOG_LEVEL`) -> exit 1, empty stdout.
+  Async tests use the `anyio` pytest plugin that comes with `mcp` (no new dependency).
+- Checked by breaking the code: a `print()` before `mcp.run()` fails 1 test, removing `force=True` 2,
+  not converting to `ToolError` 1, removing the absolute-path check 1, removing the read-only hints 1.
+- **MCP Inspector 2.19.0 (CLI mode), real output:** `tools/list` shows `read_code` with its schema and
+  `readOnlyHint: true`; `tools/call` on `sample_project/pricing.py` lines 11-14 returns `final_price`;
+  `file=../../conftest.py` returns `isError: true`, "File is outside the allowed folder".
+- 312 tests total, 0 skipped. Ruff clean (added `check=False` to one `subprocess.run`: ruff 0.17.7's
+  defaults include `PLW1510`).
+- Node.js upgraded with `winget upgrade --id OpenJS.NodeJS.22 --exact`: 22.18.0 -> **22.24.0**
+  (Inspector 2.19.0 needs `^22.23.4 || ^24.22.1 || >=26.12.1`). Still at `D:\node.exe`.
+
+How to open the server in MCP Inspector (from the project folder, Git Bash):
+```
+# Web UI (opens a browser):
+npx -y @modelcontextprotocol/inspector@2.19.0 -e WORKSPACE_DIR="$(cygpath -m "$PWD/tests/fixtures")" \
+  uv run python -m analysis_server.server
+# CLI (no browser):
+npx -y @modelcontextprotocol/inspector@2.19.0 --cli -e WORKSPACE_DIR="$(cygpath -m "$PWD/tests/fixtures")" \
+  --method tools/call --tool-name read_code \
+  --tool-arg repo_dir=sample_project file=pricing.py start_line=11 end_line=14 \
+  uv run python -m analysis_server.server
+```
+Mode flags (`--cli`, `--web`, `--tui`) must come first; the server command comes last. The CLI exits
+with code 5 when the tool result has `isError: true`.
 
 ## Sub-phase 1.6: `find_tests_for` (done)
 What works now:
@@ -263,7 +316,8 @@ Docs: https://py.sdk.modelcontextprotocol.io/ (whats-new, migration, get-started
 - **2.x renamed a lot; 1.x tutorials are wrong.** `FastMCP` is now **`MCPServer`**
   (`from mcp.server import MCPServer`); `from mcp.server.fastmcp import FastMCP` fails (confirmed).
 - Low-level server: `from mcp.server import Server`, handlers passed as `on_list_tools=` / `on_call_tool=` (no decorators in 2.x).
-- `mcp.run()` defaults to the **stdio** transport. Inspector: `uv run mcp dev server.py`.
+- `mcp.run()` defaults to the **stdio** transport. (`uv run mcp dev server.py` needs the `mcp[cli]` extra,
+  which we do not install; we launch the Inspector with `npx` instead, see Sub-phase 2.1.)
 - Client: `from mcp import Client, StdioServerParameters`; `async with Client(params) as client:`,
   then `client.list_tools()` / `client.call_tool(name, args)` (returns `.content`, `.structured_content`, `.is_error`).
 - **In-memory testing:** `Client(server_object)` connects to a server without a subprocess (for 2.4).
@@ -272,6 +326,14 @@ Docs: https://py.sdk.modelcontextprotocol.io/ (whats-new, migration, get-started
   in the low-level server become sanitized `-32603` errors (not `is_error=True` results); timeouts are float seconds.
 - Logging: stdout is the protocol channel; use `logging` (stderr). **Note for 2.1:** `MCPServer(log_level=...)`
   calls `logging.basicConfig()`. Check how this interacts with our `setup_logging()`.
+- **Re-checked 2026-12-22 (2.1)** (servers/tools, structured-output, handling-errors, run, handlers/logging,
+  get-started/testing, advanced/low-level-server; Inspector docs at modelcontextprotocol.io/docs/tools/inspector):
+  `@mcp.tool(name, title, description, annotations, structured_output)`; a returned Pydantic model becomes
+  `structuredContent`; `ToolError` (`mcp.server.mcpserver.exceptions`) -> `isError: true` with our message;
+  other exceptions -> generic message, traceback in the server log; bad arguments are rejected by the schema
+  before the function runs. `MCPServer()` calls `configure_logging()` -> `basicConfig()` with a Rich handler
+  on stderr. Inspector 2.19.0 (latest on npm) needs Node `^22.23.4 || ^24.22.1 || >=26.12.1`; `-e KEY=VALUE`
+  passes env vars; `--cwd` sets the server's folder.
 - A stdio client passes the child process only a small allow-listed environment plus what is given in `env=` (matters for passing `WORKSPACE_DIR` and tokens in 3.5).
 
 ### LangGraph 1.3.2 (for Phases 4 and 6)
@@ -317,6 +379,5 @@ before file names) and its code is never run. Tests were checked by breaking the
 304 tests passing, 0 skipped.
 
 ## Next steps
-- Phase 2, Sub-phase 2.1: minimal MCP server exposing `read_code`. Re-check the MCP SDK docs first;
-  check how `MCPServer(log_level=...)`'s `basicConfig` interacts with stderr logging; clients must pass
-  `WORKSPACE_DIR` (absolute).
+- Sub-phase 2.2: wrap the other 5 analyzers as thin tools in `server.py`; check all 6 in MCP Inspector
+  on the sample project.

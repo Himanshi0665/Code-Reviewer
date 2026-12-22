@@ -1,0 +1,165 @@
+"""Smoke tests for the MCP server (2.1). The full MCP-level test suite comes in 2.4."""
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+from mcp import Client
+from mcp.types import LATEST_PROTOCOL_VERSION
+
+from analysis_server import server
+from analysis_server.analyzers import code_reader
+
+FIXTURES = (Path(__file__).parent / "fixtures").resolve()
+STARTUP_TIMEOUT = 30  # seconds
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def workspace_env(monkeypatch):
+    monkeypatch.setenv("WORKSPACE_DIR", str(FIXTURES))
+
+
+def server_env(**changes) -> dict[str, str]:
+    """A copy of this process's environment, with WORKSPACE_DIR / LOG_LEVEL changed or removed (None)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("WORKSPACE_DIR", "LOG_LEVEL")}
+    env.update({k: v for k, v in changes.items() if v is not None})
+    return env
+
+
+@pytest.mark.anyio
+async def test_lists_only_read_code_as_read_only():
+    async with Client(server.mcp) as client:
+        tools = (await client.list_tools()).tools
+
+    (tool,) = tools
+    assert tool.name == "read_code"
+    assert tool.annotations.read_only_hint is True
+    assert tool.annotations.destructive_hint is False
+    assert tool.annotations.open_world_hint is False
+    schema = tool.input_schema
+    assert schema["required"] == ["repo_dir", "file"]
+    assert schema["properties"]["start_line"]["minimum"] == 1
+    assert set(tool.output_schema["properties"]) == {
+        "file", "start_line", "end_line", "total_lines", "content", "truncated"
+    }
+
+
+@pytest.mark.anyio
+async def test_read_code_success_and_errors(workspace_env, monkeypatch):
+    async with Client(server.mcp) as client:
+        ok = await client.call_tool(
+            "read_code", {"repo_dir": "sample_project", "file": "pricing.py", "start_line": 6, "end_line": 8}
+        )
+        bad_path = await client.call_tool("read_code", {"repo_dir": "sample_project", "file": "../../conftest.py"})
+        bad_arg = await client.call_tool(
+            "read_code", {"repo_dir": "sample_project", "file": "pricing.py", "start_line": 0}
+        )
+
+        def crash(*args, **kwargs):
+            raise RuntimeError("internal detail C:/secret/place")
+
+        monkeypatch.setattr(code_reader, "read_code", crash)
+        unexpected = await client.call_tool("read_code", {"repo_dir": "sample_project", "file": "pricing.py"})
+
+    assert ok.is_error is False
+    assert ok.structured_content["content"].startswith("def apply_discount(")
+    assert (ok.structured_content["start_line"], ok.structured_content["end_line"]) == (6, 8)
+
+    # AnalysisError -> ToolError: our safe message, no resolved path.
+    assert bad_path.is_error is True
+    (text,) = [c.text for c in bad_path.content]
+    assert "outside the allowed folder: '../../conftest.py'" in text
+    assert str(FIXTURES) not in text
+
+    # The schema rejects start_line=0 before our code runs.
+    assert bad_arg.is_error is True
+
+    # Unexpected errors: only the SDK's generic message reaches the client.
+    assert unexpected.is_error is True
+    (text,) = [c.text for c in unexpected.content]
+    assert "internal detail" not in text
+    assert "secret" not in text
+
+
+def test_stdio_stdout_is_protocol_only_and_logs_go_to_stderr():
+    process = subprocess.Popen(
+        [sys.executable, "-m", "analysis_server.server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=server_env(WORKSPACE_DIR=str(FIXTURES), LOG_LEVEL="DEBUG"),
+    )
+    lines: queue.Queue[bytes] = queue.Queue()
+    reader = threading.Thread(target=lambda: [lines.put(line) for line in process.stdout], daemon=True)
+    reader.start()
+
+    def send(message: dict) -> None:
+        process.stdin.write((json.dumps(message) + "\n").encode())
+        process.stdin.flush()
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}})
+        first = lines.get(timeout=STARTUP_TIMEOUT)
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "read_code", "arguments": {"repo_dir": "sample_project", "file": "db.py"}}})
+        second = lines.get(timeout=STARTUP_TIMEOUT)
+        process.stdin.close()
+        process.wait(timeout=STARTUP_TIMEOUT)
+    finally:
+        if process.poll() is None:
+            process.kill()
+    reader.join(timeout=5)
+    stdout = [first, second] + list(lines.queue)
+    stderr = process.stderr.read().decode()
+
+    # Every stdout line is a JSON-RPC message; nothing else is ever written there.
+    messages = [json.loads(line) for line in stdout]
+    assert all(m["jsonrpc"] == "2.0" for m in messages)
+    assert [m.get("id") for m in messages] == [1, 2]
+    result = messages[1]["result"]
+    assert result["isError"] is False
+    assert result["structuredContent"]["file"] == "db.py"
+
+    # Logs are on stderr, in our format, once each.
+    assert "INFO __main__: Code Analysis server starting (stdio)" in stderr
+    assert stderr.count("Code Analysis server starting") == 1
+    assert process.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"WORKSPACE_DIR": None}, "WORKSPACE_DIR is not set"),
+        ({"WORKSPACE_DIR": "tests/fixtures"}, "WORKSPACE_DIR must be an absolute path"),
+        ({"WORKSPACE_DIR": str(FIXTURES / "does-not-exist")}, "WORKSPACE_DIR is not usable"),
+        ({"WORKSPACE_DIR": str(FIXTURES / "sample_project" / "db.py")}, "WORKSPACE_DIR is not usable"),
+        ({"WORKSPACE_DIR": str(FIXTURES), "LOG_LEVEL": "LOUD"}, "LOG_LEVEL must be one of"),
+    ],
+    ids=["missing", "relative", "not-found", "a-file", "bad-log-level"],
+)
+def test_bad_startup_config_exits_with_code_1(changes, message):
+    completed = subprocess.run(
+        [sys.executable, "-m", "analysis_server.server"],
+        check=False,  # the exit code is what we test
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=server_env(**changes),
+        timeout=STARTUP_TIMEOUT,
+    )
+
+    assert completed.returncode == 1
+    assert completed.stdout == b""  # nothing on the protocol channel
+    assert message in completed.stderr.decode()
