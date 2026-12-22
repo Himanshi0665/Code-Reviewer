@@ -10,7 +10,7 @@ from reviewer import cli
 from reviewer.config import ConfigError
 from reviewer.mcp_clients import MCPConnectionError, MCPToolError
 from reviewer.nodes.checkout import CheckoutError
-from reviewer.nodes.fetch_pr import FetchPRError
+from reviewer.nodes.fetch_pr import FetchPRError, GitHubAuthError, PRNotFoundError
 from reviewer.nodes.static_scan import StaticScanError
 from reviewer.state import Finding, PRInfo, PRRef
 
@@ -86,7 +86,8 @@ def test_repo_not_allowed_is_refused_before_anything_starts(env, capsys, repo):
 
     assert env.calls == []  # run_review (which starts the servers) never called
     err = capsys.readouterr().err
-    assert f"Error: {repo} is not in ALLOWED_REPOS" in err
+    assert err.splitlines()[-1] == (f"Error: {repo} is not in ALLOWED_REPOS. Only repos listed there are reviewed: "
+                                    "add it to .env if it is your own or a public repo (D18).")
 
 
 def test_empty_allow_list_refuses_everything(env, monkeypatch):
@@ -117,7 +118,13 @@ def test_bad_arguments_exit_2_without_starting(env, args):
 
 @pytest.mark.parametrize("error", [
     ConfigError("Missing required setting: GITHUB_READ_TOKEN (add it to .env)"),
-    MCPConnectionError("Could not start the github MCP server"),
+    MCPConnectionError("Could not start the github MCP server. Check GITHUB_MCP_SERVER_PATH in .env "
+                       "(see docs/github_server.md)."),
+    MCPConnectionError("run_lint failed: the MCP server stopped responding (Request 'tools/call' timed out)"),
+    PRNotFoundError("PR Himanshi0665/demo-repo#999 was not found. Check the PR number, and that the repository "
+                    "exists and is public (D18)."),
+    GitHubAuthError("GitHub rejected the read token (invalid or expired). Create a new one "
+                    "(see docs/github_server.md)."),
     MCPToolError("pull_request_read failed: not found"),
     FetchPRError("Unexpected get response for Himanshi0665/demo-repo#1"),
     CheckoutError("Could not check out Himanshi0665/demo-repo at f9a83a2: fatal: not our ref"),
@@ -145,7 +152,30 @@ def test_invalid_env_is_a_known_error(env, monkeypatch, capsys):
     monkeypatch.setenv("ALLOWED_REPOS", "not a repo")
 
     assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 1
-    assert capsys.readouterr().err.splitlines()[-1].startswith("Error: ")
+    last = capsys.readouterr().err.splitlines()[-1]
+    assert last == "Error: Invalid settings in .env: ALLOWED_REPOS: each entry must look like owner/repo"  # 4.6
+
+
+def test_no_python_files_is_a_normal_result(env, capsys):
+    state = final_state(files=())
+    del state["repo_dir"], state["static_findings"]  # the graph stopped after fetch_pr
+    env.result["state"] = state
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        "", "No Python files changed in this PR; nothing to review (only .py files are reviewed, D13)."]
+
+
+def test_ctrl_c_prints_one_line(env, capsys):
+    env.result["error"] = KeyboardInterrupt()
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 130
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines()[-1] == "Interrupted: review stopped."
+    assert "Traceback" not in captured.err
 
 
 # --- untrusted text (D14) -------------------------------------------------------------------------------------

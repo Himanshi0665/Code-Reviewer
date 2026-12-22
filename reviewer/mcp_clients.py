@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp import Client, MCPError, StdioServerParameters
+from mcp import types as mcp_types
 
 from reviewer.config import Settings, load_settings
 
@@ -74,11 +75,21 @@ class Servers:
 # a server that exits at once (e.g. bad config) -> ExceptionGroup(s) around MCPError("Connection closed").
 STARTUP_ERRORS = (OSError, MCPError)
 
+# What to check when a server does not start (4.6).
+STARTUP_HINTS = {
+    "github": "Check GITHUB_MCP_SERVER_PATH in .env (see docs/github_server.md).",
+    "code-analysis": "Check that the project is installed (uv sync) and WORKSPACE_DIR.",
+}
+
+# MCPError codes that mean the server is gone, not that it refused the call (4.6; found by experiment: a server
+# that exits mid-call gives "Connection closed", one that hangs past the timeout "Request 'tools/call' timed out").
+LOST_SERVER_CODES = frozenset({mcp_types.CONNECTION_CLOSED, mcp_types.REQUEST_TIMEOUT})
+
 
 def _startup_failed(name: str, exc: BaseException) -> MCPConnectionError:
     # The cause can include the command line; keep it out of the message, log only its type.
     logger.error("Could not start the %s MCP server (%s)", name, type(exc).__name__)
-    return MCPConnectionError(f"Could not start the {name} MCP server")
+    return MCPConnectionError(f"Could not start the {name} MCP server. {STARTUP_HINTS.get(name, '')}".strip())
 
 
 async def _connect(stack: AsyncExitStack, name: str, params: StdioServerParameters) -> Client:
@@ -147,9 +158,15 @@ async def call_tool(client: Client, name: str, arguments: dict[str, Any]) -> Any
 
     Prefers `structured_content` (compact JSON, what our size guard measures, 2.5). Falls back to
     the text block parsed as JSON (GitHub's server returns JSON text), then to the plain text.
-    Raises MCPToolError with the server's message if the result is an error.
+    Raises MCPToolError with the server's message if the result is an error, and MCPConnectionError if the
+    server stopped responding (it exited, or did not answer within the timeout).
     """
-    result = await client.call_tool(name, arguments, read_timeout_seconds=CALL_TIMEOUT_SECONDS)
+    try:
+        result = await client.call_tool(name, arguments, read_timeout_seconds=CALL_TIMEOUT_SECONDS)
+    except MCPError as exc:
+        if exc.code in LOST_SERVER_CODES:
+            raise MCPConnectionError(f"{name} failed: the MCP server stopped responding ({exc})") from None
+        raise MCPToolError(f"{name} failed: {exc}") from None  # a protocol-level refusal of the call
     if result.is_error:
         raise MCPToolError(f"{name} failed: {_text(result)}")
     if result.structured_content is not None:

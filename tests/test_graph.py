@@ -1,6 +1,11 @@
 """4.5: the graph (fetch_pr -> checkout -> static_scan) and run_review, offline."""
 
+import asyncio
+import ctypes
 import json
+import os
+import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +15,7 @@ from mcp import Client
 
 from analysis_server import server
 from reviewer import graph as graph_module
+from reviewer import mcp_clients
 from reviewer.config import load_settings
 from reviewer.graph import ReviewContext, build_graph, run_review
 from reviewer.state import Finding, PRRef
@@ -113,3 +119,69 @@ async def test_run_review_creates_the_workspace_before_starting_servers(fake_nod
     assert started == [tmp_path / "ws" / "nested"]
     assert [dep for _, dep, _ in fake_nodes] == ["gh", tmp_path / "ws" / "nested", "an"]
     assert final["repo_dir"] == "r"
+
+
+# --- 4.6: no Python files; Ctrl+C ----------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_no_python_files_stops_after_fetch_pr(fake_nodes, monkeypatch, tmp_path):
+    async def fetch_pr(state, github):
+        fake_nodes.append(("fetch_pr", github, dict(state)))
+        return {"changed_files": [], "changed_lines": {}}
+
+    monkeypatch.setattr(graph_module, "fetch_pr", fetch_pr)
+    context = ReviewContext(github="gh", analysis="an", workspace_dir=tmp_path)
+
+    final = await build_graph().ainvoke({"pr": PR1}, context=context)
+
+    assert [name for name, _, _ in fake_nodes] == ["fetch_pr"]  # no checkout, no scan
+    assert final == {"pr": PR1, "changed_files": [], "changed_lines": {}}
+
+
+def is_running(pid: int) -> bool:
+    if sys.platform == "win32":  # os.kill(pid, 0) would terminate the process on Windows
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.anyio
+async def test_cancelled_review_closes_both_servers(monkeypatch, tmp_path):
+    """Ctrl+C makes asyncio.run cancel the review task; here the task is cancelled directly. Two real stdio
+    servers (the test helper flaky_server.py stands in for both) must be gone afterwards."""
+    flaky = mcp_clients.StdioServerParameters(command=sys.executable, args=[str(FIXTURES / "flaky_server.py")])
+    monkeypatch.setattr(mcp_clients, "github_server_params", lambda settings: flaky)
+    monkeypatch.setattr(mcp_clients, "analysis_server_params", lambda workspace: flaky)
+    monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
+    pids, started = [], asyncio.Event()
+
+    async def fetch_pr_that_waits(state, runtime):  # replaces the graph's wrapper, so it sees both clients
+        for client in (runtime.context.github, runtime.context.analysis):
+            pids.append((await mcp_clients.call_tool(client, "pid", {}))["result"])
+        started.set()
+        await asyncio.Event().wait()  # a long review step, until cancelled
+
+    monkeypatch.setattr(graph_module, "_fetch_pr", fetch_pr_that_waits)
+
+    task = asyncio.create_task(run_review(load_settings(env_file=None), PR1))
+    await asyncio.wait_for(started.wait(), timeout=60)
+    assert len(pids) == 2 and pids[0] != pids[1] and all(is_running(pid) for pid in pids)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    deadline = time.monotonic() + 10
+    while any(is_running(pid) for pid in pids) and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    assert not any(is_running(pid) for pid in pids)

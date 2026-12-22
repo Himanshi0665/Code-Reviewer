@@ -51,14 +51,20 @@ async def _static_scan(state: ReviewState, runtime: Runtime[ReviewContext]) -> d
     return await static_scan(state, runtime.context.analysis)
 
 
+def _after_fetch(state: ReviewState) -> str:
+    """No Python files changed (or only deleted ones): nothing to check out or scan (4.6)."""
+    return "checkout" if state["changed_files"] else END
+
+
 def build_graph() -> CompiledStateGraph:
-    """START -> fetch_pr -> checkout -> static_scan -> END. No checkpointer yet (6.1)."""
+    """START -> fetch_pr -> checkout -> static_scan -> END, or fetch_pr -> END when no Python files changed.
+    No checkpointer yet (6.1)."""
     graph = StateGraph(ReviewState, context_schema=ReviewContext)
     graph.add_node("fetch_pr", _fetch_pr)
     graph.add_node("checkout", _checkout)
     graph.add_node("static_scan", _static_scan)
     graph.add_edge(START, "fetch_pr")
-    graph.add_edge("fetch_pr", "checkout")
+    graph.add_conditional_edges("fetch_pr", _after_fetch, ["checkout", END])
     graph.add_edge("checkout", "static_scan")
     graph.add_edge("static_scan", END)
     return graph.compile()

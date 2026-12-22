@@ -67,8 +67,25 @@ def test_allowed_repos_comma_separated(monkeypatch):
 def test_allowed_repos_bad_format_rejected(monkeypatch, bad):
     monkeypatch.setenv("ALLOWED_REPOS", bad)
 
-    with pytest.raises(ConfigError, match="ALLOWED_REPOS"):
+    with pytest.raises(ConfigError, match="ALLOWED_REPOS") as info:
         load_settings(env_file=None)
+
+    # 4.6: one line, our own wording, and the bad value is not repeated.
+    assert str(info.value) == "Invalid settings in .env: ALLOWED_REPOS: each entry must look like owner/repo"
+
+
+def test_several_invalid_values_are_one_line(monkeypatch):
+    monkeypatch.setenv("ALLOWED_REPOS", "secret-looking-value")
+    monkeypatch.setenv("MAX_AGENT_ROUNDS", "0")
+
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+
+    message = str(info.value)
+    assert "\n" not in message
+    assert message.startswith("Invalid settings in .env: ")
+    assert "ALLOWED_REPOS: each entry must look like owner/repo; MAX_AGENT_ROUNDS: " in message
+    assert "secret-looking-value" not in message and "Value error" not in message
 
 
 @pytest.mark.parametrize(

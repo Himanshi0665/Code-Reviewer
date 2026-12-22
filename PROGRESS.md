@@ -5,18 +5,15 @@
 - **Done:** Phase 1 (Sub-phases 1.1–1.6; latest: `find_tests_for`)
 - **Done:** Phase 2 (Sub-phases 2.1–2.5; latest: connected to Claude Code)
 - **Done:** Phase 3 (Sub-phases 3.1–3.5; latest: Python MCP client for both servers)
-- **Done:** Sub-phases 4.1–4.5 (ReviewState and Finding; fetch_pr node and diff parser; checkout node;
-  static_scan node; graph and CLI)
-- **Next:** Sub-phase 4.6 (error handling; then the Phase 4 interview questions)
+- **Done:** Phase 4 (Sub-phases 4.1–4.6; latest: error handling)
+- **Next:** Sub-phase 5.1 (swappable LLM)
 
 ## Open questions
 - **Phase 8: the GitHub server's own log lines on stderr (4.5, approved to leave as is).** Each CLI run shows
   about 7 lines like `time=... level=INFO msg="starting server" ... readOnly=true`, mixed with our logs. The
   findings on stdout are not affected. Revisit in Phase 8 if they clutter the demo (e.g. send the child's
   stderr to a log file in `mcp_clients.py`).
-- **4.6: a `ConfigError` from `.env` is multi-line** (0.2's `"Invalid settings:\n  ALLOWED_REPOS: ..."`). The CLI
-  prints it on one line with the break shown as `\n`. 4.6 can improve the wording. Also noted: that message
-  repeats the bad `ALLOWED_REPOS` value (not a secret; 0.2's note says messages never include input values).
+- **ANSWERED in 4.6: the multi-line `ConfigError`, and the repeated `ALLOWED_REPOS` value** (see Decisions 4.6).
 - **ANSWERED in 4.5: how the clients reach the nodes, and the workspace before the analysis server** (see
   Decisions 4.5).
 - **7.3: do correct low-severity lint findings that are not in `labels.yaml` count as false positives?** (from
@@ -397,6 +394,35 @@
   (`ConfigError`, `MCPConnectionError`, `MCPToolError`, `FetchPRError`, `CheckoutError`, `StaticScanError`, not
   allowed) print one escaped `Error: ...` line on stderr and exit with 1. Any other exception keeps its
   traceback (a bug should not be hidden). Findings go to stdout, logs to stderr (`setup_logging("INFO")`).
+- **4.6, clear messages (approved).** Every message is one line, printed as `Error: ...` on stderr with exit code 1
+  (bad arguments: 2; Ctrl+C: 130). No case shows a traceback.
+
+  | Case | Message | Where |
+  |---|---|---|
+  | PR not found (404 on the first `get`) | `PR owner/repo#N was not found. Check the PR number, and that the repository exists and is public (D18).` | `fetch_pr.PRNotFoundError` |
+  | Token rejected (401 on the first `get`; added by you) | `GitHub rejected the read token (invalid or expired). Create a new one (see docs/github_server.md).` | `fetch_pr.GitHubAuthError` |
+  | Repo not in `ALLOWED_REPOS` | `owner/repo is not in ALLOWED_REPOS. Only repos listed there are reviewed: add it to .env if it is your own or a public repo (D18).` | `cli.check_allowed` |
+  | No Python files changed | `No Python files changed in this PR; nothing to review (only .py files are reviewed, D13).` (**exit 0**, a normal result) | graph stops after fetch_pr |
+  | GitHub server does not start | `Could not start the github MCP server. Check GITHUB_MCP_SERVER_PATH in .env (see docs/github_server.md).` | `mcp_clients` |
+  | Analysis server does not start | `Could not start the code-analysis MCP server. Check that the project is installed (uv sync) and WORKSPACE_DIR.` | `mcp_clients` |
+  | A server dies or hangs mid-call | `<tool> failed: the MCP server stopped responding (Connection closed)` / `(Request 'tools/call' timed out)` | `mcp_clients.call_tool` |
+  | Bad `.env` value | `Invalid settings in .env: ALLOWED_REPOS: each entry must look like owner/repo` (problems joined by `; `) | `config.load_settings` |
+  | Ctrl+C (added by you) | `Interrupted: review stopped.` (exit 130) | `cli.main`, `__main__` |
+
+  - **404 and 401 are detected from GitHub's error text** (`": 404 Not Found"`, `": 401 Bad credentials"`), the
+    only signal GitHub's server gives. Both formats were recorded live (a missing PR; a made-up token, read-only).
+    The GitHub server starts normally with a bad token, so a 401 first shows on the first `get`. Only that first
+    call is mapped. A 404 later in a review stays a plain tool error (tested).
+  - **No Python files:** a conditional edge after fetch_pr goes straight to END, so no checkout and no scan. This
+    also covers PRs whose only `.py` changes are deletions.
+  - **Lost server:** `call_tool` maps `MCPError` codes `CONNECTION_CLOSED` (-32000) and `REQUEST_TIMEOUT` (-32001)
+    to `MCPConnectionError`. Any other `MCPError` (the server refusing the call) becomes `MCPToolError`. Before
+    4.6, both showed a traceback (found by experiment).
+  - **Config (0.2 change):** one line, pydantic's `Value error, ` prefix removed, and the ALLOWED_REPOS check no
+    longer repeats the bad value (0.2's rule: messages never include input values).
+  - **Ctrl+C:** `asyncio.run` cancels the review task, the `async with` blocks close both servers, then
+    `KeyboardInterrupt` reaches `cli.main()`. A real Ctrl+C test also found that Ctrl+C **while the imports load**
+    (a few seconds on a cold start) gave a long traceback, so `__main__.py` catches it there too.
 - **Working rule (from 1.4 on):** any refactor or change outside a sub-phase's stated work is listed
   in the plan first, or asked about during the build; never only reported at the end. **Reminded in 4.5:**
   this includes design choices the plan did not mention, such as a new import between our packages (4.4's
@@ -408,6 +434,14 @@
   argument on its own line) has no new-side line, so static_scan and validate cannot attach a finding to it,
   and an inline comment cannot be placed on it. **Note for 7.1: do not plant bugs that are pure deletions**,
   because they cannot be matched to a new-side line. (Replacing a line is fine: it shows as `-` and `+`.)
+- **A private repo looks like a missing PR (4.6).** Our read token is public-only (3.1), so GitHub answers 404
+  for a private repo, and the CLI says "was not found ... exists and is public". That is accurate for D18.
+- **404/401 detection depends on GitHub's error text (4.6).** If a future GitHub MCP server version changes the
+  wording, those cases fall back to the plain one-line `pull_request_read failed: ...` (still no traceback). The
+  version is pinned (v2.4.1). Re-check the two recorded messages when upgrading.
+- **Ctrl+C during a fresh clone was not tested (4.6).** The real Ctrl+C checks hit the imports, fetch_pr, and
+  static_scan with a reused checkout. During a fresh `git fetch`, the review stops only after git returns (git
+  runs in a worker thread, at most 120 s). git is on the same console, so it should get the Ctrl+C too.
 - **A syntax-error file gives a warning, not a Finding (4.4, approved).** bandit and ruff put such a file in
   their `errors` list. static_scan logs "could not analyze <file>" and goes on with the other files. The PR's
   CI failure (fetch_pr's `ci_status`) still shows the problem.
@@ -450,6 +484,56 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 4.6: Error handling (done)
+What works now:
+- The messages under Decisions 4.6, in `reviewer/config.py`, `reviewer/mcp_clients.py`, `reviewer/nodes/fetch_pr.py`
+  (`PRNotFoundError`, `GitHubAuthError`), `reviewer/graph.py` (`_after_fetch`), `reviewer/cli.py` and
+  `reviewer/__main__.py`.
+- **`tests/fixtures/flaky_server.py`** (new, test-only): a tiny MCP server with tools `die`, `hang` and `pid`.
+- **Tests (+14, plus updated asserts):**
+  - `test_fetch_pr.py`: 404 gives `PRNotFoundError` and 401 gives `GitHubAuthError` (both with the real recorded
+    text and the exact message); another tool error passes on; a 404 in a later call is not called a missing PR.
+  - `test_mcp_clients.py`, over **real stdio** with the flaky server:
+    - a server that dies mid-call gives one plain `MCPConnectionError` (`Connection closed`);
+    - one that hangs, with a 1 s test timeout, gives one too (`timed out`);
+    - a protocol error is an `MCPToolError`;
+    - the 3 startup asserts now check the hints.
+  - `test_graph.py`:
+    - no Python files: checkout and static_scan are never called;
+    - **cancelling a review closes both servers:** two real stdio servers report their process ids; after
+      the task is cancelled (what Ctrl+C does), both processes are gone.
+  - `test_cli.py`:
+    - not found, rejected token, startup hint and lost server are each one line with exit code 1;
+    - the not-allowed wording is exact;
+    - no Python files prints its line and exits with 0;
+    - `KeyboardInterrupt` prints one line and exits with 130;
+    - a bad `.env` value gives the exact one-line message.
+  - `test_config.py`: the exact message, and several problems on one line with no value and no "Value error".
+
+  Checked by breaking the code:
+  - no 404 mapping fails 1 test, no 401 mapping 1, always running checkout 1;
+  - `MCPError` not mapped fails 3;
+  - the value back in the config message fails 6;
+  - no Ctrl+C handling: the interrupt escaped and stopped the pytest run itself (90 of 123 ran).
+- **Real Ctrl+C (checked by script, recorded here as asked):** a helper opens a **separate console** (so the
+  Ctrl+C reaches only that console), starts `python -m reviewer review Himanshi0665/demo-repo 1`, and sends
+  `CTRL_C_EVENT` after 2 s, 6 s and 8 s.
+  - All 3 runs: exit code **130**, stderr ends with the single line `Interrupted: review stopped.`, no
+    traceback.
+  - After each run: no `github-mcp-server` process left. A process check afterwards also found no
+    `analysis_server` process.
+  - 2 s hit the imports (this is how the `__main__.py` gap was found; before the fix: a long traceback, exit
+    `0xC000013A`). 6 s hit fetch_pr, and 8 s hit static_scan.
+  - Lesson for later: our shell tool starts processes with Ctrl+C ignored, and Windows passes that on to
+    children. The helper had to re-enable Ctrl+C before starting the CLI.
+- **Live checks (read-only):**
+  - `review Himanshi0665/demo-repo 999` gives the not-found message (exit 1);
+  - `review psf/requests 6963` gives the not-allowed message (exit 1, no server started);
+  - `GITHUB_MCP_SERVER_PATH` pointed at a missing file gives the startup hint (exit 1);
+  - PR #1 still prints its B608 (exit 0).
+- 629 tests total, 0 skipped. Ruff clean. Bandit on `reviewer/`: only the 2 known low issues in `checkout.py`
+  (4.3).
 
 ## Sub-phase 4.5: Graph and CLI (done)
 What works now:
@@ -1273,10 +1357,24 @@ standard-library shop app with tests and pinned-SHA Actions CI, green on main. I
 `also_acceptable` entries. CI results are readable with our token (check runs, confirmed by REST and MCP).
 `reviewer/mcp_clients.py` drives both servers over stdio from Python. 414 tests passing, 0 skipped.
 
+## Phase 4 summary
+The reviewer's first end to end run, with no LLM. `python -m reviewer review <owner/repo> <pr>` runs a LangGraph
+graph:
+- **fetch_pr:** PR info, `.py` files, changed lines from the diff, and CI from check runs, all through GitHub's
+  read-only server. The PR body is never read.
+- **checkout:** a token-less, isolated, shallow fetch of the head SHA, without submodules, reused when
+  present.
+- **static_scan:** bandit and ruff through our server, filtered to changed lines, as `Finding`s with
+  `rule_id`. B101 is dropped in test files.
+
+The MCP sessions reach the nodes through LangGraph's runtime context. The CLI refuses repos outside
+`ALLOWED_REPOS` before anything starts, escapes all PR text (D14), and gives one-line messages for every failure
+case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `shop/catalog.py:55`); PRs #2 and #3
+have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
+
 ## Next steps
-- Sub-phase 4.6: clear messages for: PR not found, repo not in `ALLOWED_REPOS` (already enforced in 4.5;
-  final wording and tests), no Python files changed, MCP server not reachable. Done when tests cover every
-  case. Then ask the Phase 4 interview questions. Notes:
-  - today a missing PR surfaces as `MCPToolError("pull_request_read failed: ...")` with GitHub's text;
-  - "no Python files changed" currently runs checkout and static_scan anyway (static_scan returns `[]`);
-  - see the open question on the multi-line `ConfigError`.
+- Sub-phase 5.1: `reviewer/llm.py`, a swappable LLM factory for `groq` and `gemini` (check that the chosen models
+  support tool calling), a dev cache controlled by `LLM_CACHE`, and an LLM call counter. Done when switching
+  `LLM_PROVIDER` works, mocked tests pass, and the cache works. Check the providers' current docs, and
+  remember D18 (only public or own code is sent to them). 5.3 must also decide how MCP tools reach the LLM (see
+  Open questions).

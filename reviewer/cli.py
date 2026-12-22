@@ -29,6 +29,11 @@ from reviewer.state import PRRef, ReviewState
 KNOWN_ERRORS = (ConfigError, MCPConnectionError, MCPToolError, FetchPRError, CheckoutError, StaticScanError)
 
 
+NO_PYTHON_FILES = "No Python files changed in this PR; nothing to review (only .py files are reviewed, D13)."
+INTERRUPTED = "Interrupted: review stopped."
+INTERRUPTED_EXIT_CODE = 130  # the usual exit code after Ctrl+C
+
+
 class NotAllowedError(Exception):
     """The repo is not in ALLOWED_REPOS."""
 
@@ -58,11 +63,12 @@ def parse_pr(repo: str, number: int) -> PRRef:
 def check_allowed(settings: Settings, pr: PRRef) -> None:
     allowed = {repo.lower() for repo in settings.allowed_repos}  # GitHub names ignore case
     if pr.full_name.lower() not in allowed:
-        raise NotAllowedError(f"{pr.full_name} is not in ALLOWED_REPOS (add it to .env to review it)")
+        raise NotAllowedError(f"{pr.full_name} is not in ALLOWED_REPOS. Only repos listed there are reviewed: "
+                              "add it to .env if it is your own or a public repo (D18).")
 
 
 def format_report(state: ReviewState) -> str:
-    pr, info, findings = state["pr"], state["pr_info"], state["static_findings"]
+    pr, info = state["pr"], state["pr_info"]
     lines = [
         f"{pr.full_name} PR #{pr.number}: {safe(info.title)}",
         (
@@ -71,6 +77,10 @@ def format_report(state: ReviewState) -> str:
         ),
         "",
     ]
+    if not state["changed_files"]:  # the graph stopped after fetch_pr (4.6)
+        lines.append(NO_PYTHON_FILES)
+        return "\n".join(lines)
+    findings = state["static_findings"]
     if not findings:
         lines.append("Static findings: none")
     else:
@@ -108,5 +118,8 @@ def main(argv: list[str] | None = None) -> int:
     except (NotAllowedError, *KNOWN_ERRORS) as exc:
         print(f"Error: {safe(str(exc))}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:  # asyncio.run cancels the review first, so both servers are closed (4.6)
+        print(INTERRUPTED, file=sys.stderr)
+        return INTERRUPTED_EXIT_CODE
     print(format_report(state))
     return 0

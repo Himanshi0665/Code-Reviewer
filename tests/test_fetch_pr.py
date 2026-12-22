@@ -8,7 +8,13 @@ import pytest
 
 from reviewer.mcp_clients import MCPToolError
 from reviewer.nodes import fetch_pr as node
-from reviewer.nodes.fetch_pr import FetchPRError, ci_status, fetch_pr
+from reviewer.nodes.fetch_pr import (
+    FetchPRError,
+    GitHubAuthError,
+    PRNotFoundError,
+    ci_status,
+    fetch_pr,
+)
 from reviewer.state import PRRef
 
 GITHUB_FIXTURES = Path(__file__).parent / "fixtures" / "github"
@@ -261,10 +267,52 @@ async def test_unexpected_response_is_a_clean_error(method, bad):
     assert str(info.value) == f"Unexpected {method} response for Himanshi0665/demo-repo#1"
 
 
-@pytest.mark.anyio
-async def test_github_tool_error_is_passed_on():
-    responses = recorded(1)
-    responses["get"] = lambda args: text_result("failed to get pull request: 404 Not Found", is_error=True)
+# Real messages from GitHub's server v2.4.1, recorded live in 4.6 (a missing PR; a fake token).
+NOT_FOUND_TEXT = ("failed to get pull request: GET https://api.github.com/repos/Himanshi0665/demo-repo/pulls/999: "
+                  "404 Not Found []")
+BAD_CREDENTIALS_TEXT = ("failed to get pull request: GET https://api.github.com/repos/Himanshi0665/demo-repo/pulls/1: "
+                        "401 Bad credentials []")
 
-    with pytest.raises(MCPToolError, match="404 Not Found"):
+
+@pytest.mark.anyio
+async def test_missing_pr_gives_a_clear_error():
+    responses = recorded(1)
+    responses["get"] = lambda args: text_result(NOT_FOUND_TEXT, is_error=True)
+
+    with pytest.raises(PRNotFoundError) as info:
+        await run(responses)
+
+    assert str(info.value) == ("PR Himanshi0665/demo-repo#1 was not found. Check the PR number, and that the "
+                               "repository exists and is public (D18).")
+    assert isinstance(info.value, FetchPRError)
+
+
+@pytest.mark.anyio
+async def test_rejected_token_gives_a_clear_error():
+    responses = recorded(1)
+    responses["get"] = lambda args: text_result(BAD_CREDENTIALS_TEXT, is_error=True)
+
+    with pytest.raises(GitHubAuthError) as info:
+        await run(responses)
+
+    assert str(info.value) == ("GitHub rejected the read token (invalid or expired). Create a new one "
+                               "(see docs/github_server.md).")
+    assert isinstance(info.value, FetchPRError)
+
+
+@pytest.mark.anyio
+async def test_other_github_tool_error_is_passed_on():
+    responses = recorded(1)
+    responses["get"] = lambda args: text_result("failed to get pull request: 403 API rate limit exceeded", is_error=True)
+
+    with pytest.raises(MCPToolError, match="403 API rate limit exceeded"):
+        await run(responses)
+
+
+@pytest.mark.anyio
+async def test_404_text_in_a_later_call_is_not_reported_as_missing_pr():
+    responses = recorded(1)
+    responses["get_diff"] = lambda args: text_result(NOT_FOUND_TEXT, is_error=True)
+
+    with pytest.raises(MCPToolError):
         await run(responses)

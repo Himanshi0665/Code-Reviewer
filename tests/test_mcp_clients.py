@@ -153,7 +153,7 @@ async def test_analysis_server_over_real_stdio():
 async def test_server_that_cannot_start_gives_clear_error(github_settings, monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_MCP_SERVER_PATH", str(tmp_path / "missing-server.exe"))
 
-    with pytest.raises(MCPConnectionError, match="^Could not start the github MCP server$") as info:
+    with pytest.raises(MCPConnectionError, match=r"^Could not start the github MCP server\. Check GITHUB_MCP_SERVER_PATH in \.env \(see docs/github_server\.md\)\.$") as info:
         async with open_servers(load_settings(env_file=None), workspace_dir=FIXTURES):
             pass
 
@@ -184,7 +184,7 @@ async def test_second_server_failing_to_start_is_not_wrapped(github_settings, mo
     monkeypatch.setattr(mcp_clients, "analysis_server_params", lambda ws: mcp_clients.StdioServerParameters(
         command=sys.executable, args=["-m", "analysis_server.server"], env={"WORKSPACE_DIR": "relative"}))
 
-    with pytest.raises(MCPConnectionError, match="^Could not start the code-analysis MCP server$"):
+    with pytest.raises(MCPConnectionError, match=r"^Could not start the code-analysis MCP server\. Check that the project is installed \(uv sync\) and WORKSPACE_DIR\.$"):
         async with open_servers(github_settings, workspace_dir=FIXTURES):
             pass
 
@@ -207,6 +207,48 @@ async def test_server_that_exits_at_once_gives_clear_error(monkeypatch):
     monkeypatch.setattr(mcp_clients, "analysis_server_params", lambda ws: mcp_clients.StdioServerParameters(
         command=sys.executable, args=["-m", "analysis_server.server"], env={"WORKSPACE_DIR": "relative"}))
 
-    with pytest.raises(MCPConnectionError, match="^Could not start the code-analysis MCP server$"):
+    with pytest.raises(MCPConnectionError, match=r"^Could not start the code-analysis MCP server\. Check that the project is installed \(uv sync\) and WORKSPACE_DIR\.$"):
         async with open_analysis_server(FIXTURES):
             pass
+
+
+# --- 4.6: a server that stops responding during a call -------------------------------------------------------
+
+FLAKY_SERVER = FIXTURES / "flaky_server.py"
+
+
+def flaky_params(ws=None):
+    return mcp_clients.StdioServerParameters(command=sys.executable, args=[str(FLAKY_SERVER)])
+
+
+@pytest.mark.anyio
+async def test_server_that_dies_mid_call_gives_one_clear_error(monkeypatch):
+    monkeypatch.setattr(mcp_clients, "analysis_server_params", flaky_params)
+
+    with pytest.raises(MCPConnectionError) as info:
+        async with open_analysis_server(FIXTURES) as client:
+            await call_tool(client, "die", {})
+
+    assert str(info.value) == "die failed: the MCP server stopped responding (Connection closed)"
+
+
+@pytest.mark.anyio
+async def test_server_that_hangs_gives_one_clear_error(monkeypatch):
+    monkeypatch.setattr(mcp_clients, "analysis_server_params", flaky_params)
+    monkeypatch.setattr(mcp_clients, "CALL_TIMEOUT_SECONDS", 1.0)
+
+    with pytest.raises(MCPConnectionError) as info:
+        async with open_analysis_server(FIXTURES) as client:
+            await call_tool(client, "hang", {})
+
+    assert str(info.value) == "hang failed: the MCP server stopped responding (Request 'tools/call' timed out)"
+
+
+@pytest.mark.anyio
+async def test_protocol_error_from_the_server_is_a_tool_error():
+    class Refusing:
+        async def call_tool(self, name, arguments, read_timeout_seconds=None):
+            raise mcp_clients.MCPError(code=mcp_clients.mcp_types.INVALID_PARAMS, message="bad pullNumber")
+
+    with pytest.raises(MCPToolError, match="^pull_request_read failed: bad pullNumber$"):
+        await call_tool(Refusing(), "pull_request_read", {})

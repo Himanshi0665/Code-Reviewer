@@ -57,7 +57,7 @@ class Settings(BaseSettings):
         for repo in repos:
             owner, slash, name = repo.partition("/")
             if not slash or not owner or not name or "/" in name:
-                raise ValueError(f"'{repo}' is not in owner/repo format")
+                raise ValueError("each entry must look like owner/repo")  # no value in messages (0.2, 4.6)
         return repos
 
     def require(self, key: str) -> Any:
@@ -93,8 +93,9 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
     except ValidationError as exc:
         # Build the message from the key names and pydantic's reason only.
         # The raw error includes the input values, which could be secrets.
+        # One line (4.6), without pydantic's "Value error, " prefix on our own validators' messages.
         problems = [
-            f"{'.'.join(str(part) for part in error['loc']).upper()}: {error['msg']}"
+            f"{'.'.join(str(part) for part in error['loc']).upper()}: {error['msg'].removeprefix('Value error, ')}"
             for error in exc.errors()
         ]
-        raise ConfigError("Invalid settings:\n  " + "\n  ".join(problems)) from None
+        raise ConfigError("Invalid settings in .env: " + "; ".join(problems)) from None
