@@ -3,6 +3,7 @@
 A **read-only** MCP server (stdio) that runs static analysis on Python repositories in a local folder
 (`WORKSPACE_DIR`). It knows nothing about GitHub (D3) and never runs the code it analyzes (D15).
 Code: `analysis_server/server.py`; logic lives in `analysis_server/analyzers/`.
+D-numbers (such as D3) refer to the design decisions in [PROJECT_SPEC.md](../PROJECT_SPEC.md#3-decisions-made-do-not-change-without-asking).
 
 ## The 6 tools
 

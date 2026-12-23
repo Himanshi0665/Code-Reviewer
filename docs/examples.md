@@ -194,7 +194,9 @@ approval prompt. In the evaluation this PR counts as found, with no false positi
 ## 3. A refused repository
 
 The reviewer only reviews repositories listed in `ALLOWED_REPOS` (D18: reviewed code is sent to the LLM
-provider). Here `psf/requests` is not listed:
+provider). D-numbers (such as D18) refer to the design decisions in
+[PROJECT_SPEC.md](../PROJECT_SPEC.md#3-decisions-made-do-not-change-without-asking). Here `psf/requests` is not
+listed:
 
 ```
 uv run python -m reviewer review psf/requests 6963

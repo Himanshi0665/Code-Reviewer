@@ -39,6 +39,8 @@
   push protection.
 - **Done:** Sub-phase 8.4 (example interactions): `docs/examples.md`, real outputs (4 Claude Code questions on the
   Code Analysis server, a full PR #7 review from the cache, the `ALLOWED_REPOS` refusal), checked by a test.
+- **Done:** Sub-phase 8.5 (demo script and resume bullets, both approved by you). **Phase 8 complete; the project
+  is complete.** Final interview questions asked.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1012,6 +1014,45 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Phase 8 summary
+The project is documented and public. `docs/architecture.md` has two Mermaid diagrams whose flow a test checks
+against the graph's nodes; the README covers architecture, setup, the security model and the held-out results, and
+a test checks that each of its "N of M" figures is in RESULTS.md. A fresh clone works by following only the README.
+Two scanners found no secret anywhere in the git history, and pip-audit is clean. The repo is public, with secret
+scanning and push protection on. `docs/examples.md` holds real outputs, checked by a test that re-runs the tool
+calls. `docs/demo_script.md` is a rehearsed 2-minute demo. 1085 tests passing.
+
+## Sub-phase 8.5: Demo script and resume bullets (done; both approved by you)
+- **`docs/demo_script.md`** (new): a checklist for before recording (Git Bash, `PUBLISH_DRY_RUN=true`, the LLM
+  cache, `__pycache__` cleared, three windows, one practice run by hand), then a time / on screen / say table for
+  six parts: the problem; the architecture diagram; a live review of demo PR #7 (from the cache, answer `n`); the
+  posted review on demo PR #1; Claude Code with the Code Analysis server (the path refusal, "Yes" for this call
+  only); the held-out results with counts and the caveat. Its figures (7 of 10 (70%), 7 of 9 (78%), 2 of 2 (100%),
+  2 of 12 (17%)) are checked by `tests/test_readme_numbers.py`, now run on both README.md and the demo script.
+  Break-checks: "78%" to "77%" and "2 of 12 (17%)" to "3 of 12 (25%)" both failed the test.
+- **Rehearsal (your rule: a real terminal, the answer typed after the prompt):** the review ran in a real Windows
+  console (ConPTY, via `pywinpty` 3.1.2 run with `uvx`, outside the project) through Git Bash; `n` and Enter were
+  sent as keystrokes only after the prompt appeared. Without a filter: the prompt after 9.2 s, "Rejected: nothing
+  was published.", exit 0, 11.5 s in total, 0 LLM calls (4 from the cache).
+- **Your option (a), filtering stderr with `2> >(grep -v '^time=' >&2)`, does not work, and was dropped (your
+  decision: option b, no filter).** Root cause: in a real console, Python's `input()` writes its prompt to
+  **stderr**. `grep` passes on whole lines only, and the prompt has no newline, so it stays inside `grep`. With the
+  filter the report showed, then nothing for 45 s, without the prompt: the review waited for an answer the viewer
+  could not see. With piped input (8.4) the prompt goes to stdout, so piped tests cannot show this. **No code change
+  for GitHub's server logs** (your decision: not worth changing the reviewer after the held-out results). The script
+  says to use Git Bash, not to filter stderr, and why. The stuck rehearsal run was stopped, and no process from it
+  was left.
+- **Resume bullets (approved by you; in the chat only, not in the repo, your answer 1).** They use only held-out
+  figures from RESULTS.md, checked with the same rule as the test: **7 of 10 (70%)** recall after the judge, **7 of
+  9 (78%)** precision after the judge, **2 of 2 (100%)** clean PRs with no false positives (gpt-oss-120b);
+  **1 of 10 (10%)** recall and **9 of 12 (75%)** not reviewed (gpt-oss-20b, rejected tool calls). Also: 12 held-out
+  PRs created after the prompts were frozen and tagged, a 6-tool MCP server, over 1,000 tests, and the gitleaks
+  history scan (8.3).
+- **D-number note (your addition):** one line in `docs/examples.md` (the first D-number reached from the README),
+  `docs/analysis_server.md` and `docs/github_server.md`, linking to
+  `PROJECT_SPEC.md#3-decisions-made-do-not-change-without-asking` (the anchor exists on GitHub).
+- Tests: 1085 passed; ruff clean.
 
 ## Sub-phase 8.4: Example interactions (done)
 - **`docs/examples.md`** (new), real outputs from 2026-12-23, copied into a template by a script (in the
@@ -2624,10 +2665,10 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- By Phase 7 at the latest (deferred from 5.6): the Gemini full-review runs, `LLM_PROVIDER=gemini python -m reviewer
-  review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; answer
-  `n` at the approval prompt; stop on repeated 503s or when the quota runs out.
-- Sub-phase 7.2: eval runner (`evals/run_eval.py`: the graph without approval and publish on every labeled PR,
-  raw results saved as JSON). Decide there: the YAML parser, the LLM cache, and the daily request limits (about 15
-  PRs x 3-5 calls on Groq's 100/day). Before any Gemini eval run: the deferred 5.6 Gemini full-review runs. Renew
-  the tokens before 2027-03-22 if Phase 7 runs would cross it.
+The project is complete (Phases 0-8). Left for you, outside the sub-phases:
+- Record the 2-minute demo with `docs/demo_script.md` (one practice run by hand first, in Git Bash).
+- Push the 8.5 commit; check that `docs/demo_script.md` renders on GitHub (the 8.4 commit is already pushed).
+- Both tokens expire on 2027-03-22: renew them before any later run (`docs/github_server.md`, 6.4 lesson: prove a
+  write permission with a write).
+- Any Future Work version (RESULTS.md F1-F7) must be evaluated on new held-out PRs, not on #4-#15. Gemini stays
+  deferred until its free tier is available.

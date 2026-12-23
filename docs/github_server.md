@@ -3,6 +3,7 @@
 The reviewer reads PR data (info, changed files, diff, CI status) through **GitHub's official MCP server**
 (D1), run **locally** as a pinned, checksum-verified binary. Only one tool is enabled: `pull_request_read`,
 in read-only mode. The server is not part of this repository and is never committed.
+D-numbers (such as D1) refer to the design decisions in [PROJECT_SPEC.md](../PROJECT_SPEC.md#3-decisions-made-do-not-change-without-asking).
 
 ## Version
 
