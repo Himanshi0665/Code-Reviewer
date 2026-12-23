@@ -28,7 +28,10 @@
 - **Done:** Sub-phase 7.4 (compare models): Groq gpt-oss-120b vs gpt-oss-20b (D7 changed), tables in
   `evals/RESULTS.md`, checked against `evals.compare` by a test.
 - **Done:** Sub-phase 7.5 (error analysis): every miss and false positive analyzed, 6 lessons and Future Work F1-F7
-  in `evals/RESULTS.md`. **Phase 7 complete**; Phase 7 interview questions asked. Next: Phase 8 (documentation).
+  in `evals/RESULTS.md`. **Phase 7 complete**; Phase 7 interview questions asked.
+- **Done (pending your GitHub check):** Sub-phase 8.1 (architecture diagram): `docs/architecture.md`, two Mermaid
+  diagrams. "Done when: it renders on GitHub" is checked by you after pushing (the repo is private; the public API
+  answers 404).
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1002,6 +1005,28 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 8.1: Architecture diagram (done; rendering checked by you on GitHub)
+- **`docs/architecture.md`** (new), plain Mermaid (`flowchart`, `subgraph`, `classDef`, quoted labels):
+  - **Big picture** (Section 4.1 matched to the code): CLI -> reviewer; GitHub official MCP server (pinned binary,
+    stdio, read-only mode, `pull_request_read` only, read token); shallow `git clone` with no token and no
+    submodules into `WORKSPACE_DIR`; Code Analysis MCP server (reads only inside `WORKSPACE_DIR`, never runs code);
+    LLM provider (Groq or Gemini, prompts include the reviewed code, D18) and `.llm_cache`; publisher (REST, write
+    token, one COMMENT review, only after `y`, only for `ALLOWED_REPOS`, never in a dry run). Three bullets on the
+    boundaries (read vs write, code never run, the LLM sees the code).
+  - **LangGraph flow** exactly as `build_graph`: START -> fetch_pr -> checkout -> static_scan -> investigate ->
+    validate -> human_approval -> publish -> End; early ends after fetch_pr (no Python files) and validate (no
+    findings); approval `y` -> publish, `n` -> End, `e` -> human_approval again (End if every finding was removed).
+    LLM nodes (investigate, validate) yellow, the pause (human_approval) blue, with `color:#000` so the text stays
+    readable in GitHub's dark mode. A step table under it (Section 4.3, updated).
+- **`tests/test_architecture_md.py`** (new, 2 tests): the flow diagram (first mermaid block after the
+  `<!-- langgraph-flow` marker) must define exactly the nodes of `build_graph()` (lowercase ids with a shape;
+  START/STOP are not nodes). Break-checks (4, all caught, file restored from a copy): a renamed node, an extra node,
+  a missing node, the marker gone.
+- **For 8.2 (your note): extend the node-name test so the README's copy of the diagrams is checked too.**
+- **Rendering:** not checked locally (no Mermaid tooling installed: mermaid-cli would download a headless
+  Chromium). You push and open `docs/architecture.md` on GitHub; the Mermaid Live Editor is a fallback.
+- Phase 8 notes not used here: the GitHub server's stderr lines (8.4/8.5 demo) and the Future Work rule (8.2).
 
 ## Sub-phase 7.5: Error analysis (done)
 - **Read-only analysis:** the committed results JSON, the run logs (`$TEMP/eval72*.err`, `eval74_20b*.err`: which
