@@ -25,6 +25,8 @@
   Before any Gemini eval run (7.4): the deferred 5.6 Gemini runs (third try on 2026-12-23 also blocked by 503s).
 - **Done:** Sub-phase 7.3 (metrics, offline), built while the 7.2 resume waits for Groq's quota (your decision).
   Tested on the partial results file; **the final numbers come after the 7.2 resume.**
+- **Done:** Sub-phase 7.4 (compare models): Groq gpt-oss-120b vs gpt-oss-20b (D7 changed), tables in
+  `evals/RESULTS.md`, checked against `evals.compare` by a test. Next: 7.5 (error analysis, lessons in RESULTS.md).
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -296,6 +298,24 @@
   demo-repo PR with a CI run.
 
 ## Decisions made during the build
+- **D7 CHANGED in 7.4 (your decision, 2026-12-23): 7.4 compares Groq `openai/gpt-oss-120b` (the finished 7.2 run)
+  with Groq `openai/gpt-oss-20b`,** because Gemini's free tier was overloaded (503 "high demand") on all three tries
+  of the deferred 5.6 runs (2026-12-22/23). **Gemini stays deferred;** it can be added later as a third column if it
+  becomes available (the 5.6 Gemini runs first). PROJECT_SPEC.md's D7 row has a one-line note pointing here.
+  - **Only the model changes:** `LLM_MODEL=openai/gpt-oss-20b` for the one command. The frozen fingerprint covers
+    the prompts and the *default* models, not `LLM_MODEL`, so it still matches. The cache key includes the model,
+    so every 20b call is fresh; a resume cannot mix models (`model` is one of `SAME_RUN_KEYS`).
+  - **Quota check (one request, "Say OK", no cache, no repository code):** HTTP 200,
+    `x-ratelimit-remaining-requests: 99`, `limit-requests: 100`, `reset-requests: 14m24s`,
+    `remaining-tokens: 7911`, `limit-tokens: 8000`, `reset-tokens: 667ms`. **The request count is separate from
+    120b's** (99 left after one request, on a day with dozens of 120b requests); the token limit per minute is the
+    same.
+  - **Docs checked (Groq, 2026-12-23):** rate limits page: `openai/gpt-oss-20b` and `-120b` both 10 RPM, 100 RPD,
+    8K TPM, 200K TPD ("Rate limits apply at the organization level"; the page does not say whether its table is
+    the free or the Developer plan, so our headers are the proof). Model page: tool use and function calling,
+    131,072 context window. Deprecations page: neither model listed.
+  - **Fairness caveat for RESULTS.md:** the prompts were tuned with 120b (on PRs #1-3), so 20b runs on prompts not
+    tuned for it.
 - **1.1, analysis_server independence (D3):** `analysis_server` never imports from `reviewer`.
   It reads `WORKSPACE_DIR` from the **environment only** (`os.environ`, default `./workspace`)
   and **never reads `.env`** (that file holds tokens the server does not need). MCP clients must
@@ -980,6 +1000,43 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 7.4: Compare models (done)
+- **D7 changed** (see Decisions): Groq `openai/gpt-oss-120b` (the 7.2 run) vs Groq `openai/gpt-oss-20b`; Gemini
+  deferred. PROJECT_SPEC.md's D7 row has the one-line note you gave.
+- **The 20b run** (`evals/results/groq-20261223T130755Z.json`): `LLM_MODEL=openai/gpt-oss-20b python -m
+  evals.run_eval --provider groq`, all 15 PRs, cache on (new keys: the model is part of the cache key), 60 s pause.
+  - First sitting 13:07:55Z at `eab4148`, clean tree (`git_dirty: false`). **Stopped at PR #8 on a 429** after
+    PRs #1-#7: retry waits of 5-9 s and about 10,400 tokens in 11 s, i.e. the 8K tokens/minute limit (26 of 100
+    daily requests used): infrastructure, so re-run. PR #8's four cache entries (rounds 1-4, 18:45:47-18:45:58
+    local) were deleted, then `--resume` (13:16:59Z): no 429s. One deleted name (`af9710...`) came back at 18:47:05,
+    written by the resume's fresh round 1 (same request, same key); PR #8 shows +0 cached. The resume ran with only
+    new files (`compare.py`, tests) and docs changed; run_eval, metrics, labels, prompts and reviewer code as at
+    `eab4148`. The file's `notes` record all of this.
+  - **0-cache-hit rule: PASSED, all 15 PRs** (fresh calls only).
+  - **11 of 15 PRs not reviewed (reviewer errors, final, never re-run):** Groq HTTP 400 on malformed tool calls:
+    7 x `read_code` without `start_line`/`end_line` (#2, #3, #4, #6, #7, #9, #10), 4 x arguments not valid JSON
+    (#5, #8, #11, #13). Reviewed: #1, #12, #14, #15. **For 7.5 and Future Work** (with 120b's #4 and #11): recover
+    from provider-side tool-call rejections.
+  - Requests: about 40 HTTP attempts recorded plus PR #8's 8 in the first sitting, plus 1 quota check.
+- **`evals/compare.py`** (new): `python -m evals.compare <file> <file> ...` prints side-by-side tables, one column
+  per model, every number from `evals/metrics.py`: runs (file, complete or INCOMPLETE, head SHA); held-out recall,
+  recall on reviewed PRs and precision before and after the judge, false positives (static, duplicates), clean PRs,
+  errors; per category; cost per reviewed held-out PR (requests, HTTP attempts, tokens, mean and median seconds;
+  tuned PRs left out since they may be cached); tuned PRs separately; per-PR outcomes. Refuses unfrozen prompts,
+  other labels, or the same model twice.
+- **`evals/RESULTS.md`** (new): hand-written summary, setup, reading notes and limitations; the tables between
+  `<!-- evals.compare: <files> -->` and `<!-- end evals.compare -->` are pasted exactly from `evals.compare`.
+  **`tests/test_results_md.py` (your addition 1)** re-runs `evals.compare` on the files named in the marker and
+  fails on any difference. "Lessons" is left for 7.5.
+- **Final numbers (held-out, after the judge):** 120b recall **7 of 10 (70%)**, precision **7 of 9 (78%)**, 2 of 12
+  not reviewed; 20b recall **1 of 10 (10%)**, precision 1 of 1, **9 of 12 not reviewed**. Clean PRs: 2 of 2 with no
+  false positives for both.
+- **Tests:** `tests/test_compare.py` 9, `tests/test_results_md.py` 2; full suite **1074 passed**; ruff clean;
+  bandit no issues in `evals/`. **Break-checks: 10 on compare.py, all caught** (the first round had two failed
+  restores, again a mutation that made its own undo text appear twice; the file was restored from a copy and all
+  10 re-run with a copy-based restore, each on a fresh copy), **2 on RESULTS.md** (one number edited, one results
+  file dropped from the marker), both caught.
 
 ## Sub-phase 7.3: Metrics, offline (done; final numbers after the 7.2 resume)
 - **`evals/metrics.py`** (new): `python -m evals.metrics evals/results/<file>.json` prints a markdown report. No LLM

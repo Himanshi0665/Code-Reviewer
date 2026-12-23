@@ -105,7 +105,7 @@ It is measured with an **evaluation** on PRs with planted bugs (recall, precisio
 | D4 | Reviewer is a **LangGraph** graph with 7 steps (Section 4.3) | Clear, controllable agent flow; supports human-in-the-loop |
 | D5 | Steps 1–3 (fetch, checkout, static scan) use **no LLM** | Cheap, fast, predictable; LLM only where reasoning is needed |
 | D6 | **Swappable LLM:** provider and model chosen in `.env` (`groq` or `gemini`) | Free-tier limits change; never get stuck; compare models in the eval |
-| D7 | Use **Groq** while building, **Gemini** for final eval/demo (both compared in eval) | Groq is fast for iteration; Gemini for quality |
+| D7 | Use **Groq** while building, **Gemini** for final eval/demo (both compared in eval) | Groq is fast for iteration; Gemini for quality Changed in 7.4: compared Groq gpt-oss-120b vs gpt-oss-20b because Gemini's free tier was overloaded; see PROGRESS.md. |
 | D8 | Limit the agent loop to `MAX_AGENT_ROUNDS` (default 8) | Controls cost, rate limits and infinite loops |
 | D9 | Validate all findings in **one batched LLM call** | Fewer requests |
 | D10 | **LLM response cache** for development (toggle with `LLM_CACHE`) | Saves free-tier requests while testing |
