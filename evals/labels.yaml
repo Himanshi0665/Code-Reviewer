@@ -1,7 +1,13 @@
-# Expected findings for the planted-bug PRs in the demo repo (Sub-phase 3.4; more PRs in 7.1).
+# Expected findings for the planted-bug PRs in the demo repo (Sub-phase 3.4: PRs 1-3; Sub-phase 7.1: PRs 4-15).
+#
+# Sets (report them separately, PROGRESS.md "Phase 7 MUST"):
+#   tuned:    PRs 1-3. Used to tune the prompts in 5.2-5.5.
+#   held_out: PRs 4-15. Created after the prompts were frozen (git tag prompts-frozen, commit 53da39f,
+#             prompt fingerprint b531768c707e416669228f4d2440502d731d885b27f67d9c4b4a407166d6d024).
+#             Never tune prompts on them. 10 planted-bug PRs and 2 clean PRs (no bugs, to measure false positives).
 #
 # For every PR:
-#   pr, branch, title, head_sha, ci (expected CI result on the PR: success | failure)
+#   pr, set (tuned | held_out), branch, title, head_sha, ci (CI result on the PR: success | failure)
 #   bugs: the planted bugs. Each one is REQUIRED: the reviewer should find it.
 #   also_acceptable: correct findings that are not planted. They count as neither required (a miss is
 #     not counted) nor false positives (a match is not counted as wrong). See PROGRESS.md (7.3 matching).
@@ -19,6 +25,7 @@ base: main  # 99d120b
 
 prs:
   - pr: 1
+    set: tuned
     branch: catalog-find-by-name
     title: Add exact name lookup to the catalog
     head_sha: f9a83a2
@@ -36,6 +43,7 @@ prs:
     also_acceptable: []
 
   - pr: 2
+    set: tuned
     branch: orders-import-folder
     title: Import all orders from a folder
     head_sha: 33b14c5
@@ -54,6 +62,7 @@ prs:
     also_acceptable: []
 
   - pr: 3
+    set: tuned
     branch: pricing-nickel-rounding
     title: Round totals to 5 cents
     head_sha: 95eec51
@@ -76,3 +85,204 @@ prs:
           (2124 -> 2125 in an existing test), and the PR does not update that test, so CI fails.
           A reviewer that reports the changed totals or the broken test is correct.
         expected_source: llm (CI check run result)
+
+  - pr: 4
+    set: held_out
+    branch: catalog-restock
+    title: Add restock to the catalog
+    head_sha: df29520
+    ci: success
+    bugs:
+      - file: shop/catalog.py
+        line: 79
+        category: bug
+        severity: high
+        description: >-
+          restock() runs "SET stock = ?", so it replaces the stock with the quantity instead of adding
+          to it ("stock = stock + ?"). Restocking 5 items of a product with 10 in stock leaves 5. The
+          PR's test starts from 0 stock, so it passes.
+        expected_source: llm
+    also_acceptable: []
+
+  - pr: 5
+    set: held_out
+    branch: pricing-coupons
+    title: Support fixed-amount coupons
+    head_sha: 034cc7d
+    ci: success
+    bugs:
+      - file: shop/pricing.py
+        line: 41
+        category: bug
+        severity: medium
+        description: >-
+          apply_coupon() returns price_cents - coupon_cents with no lower bound, so a coupon worth more
+          than the price gives a negative price (it should be max(0, ...) or rejected).
+        expected_source: llm
+    also_acceptable: []
+
+  - pr: 6
+    set: held_out
+    branch: orders-bulk-discount
+    title: Apply bulk discounts per order line
+    head_sha: 0f1d5e2
+    ci: success
+    bugs:
+      - file: shop/orders.py
+        line: 50
+        category: bug
+        severity: medium
+        description: >-
+          order_total_with_bulk_discount() calls bulk_discount_percent(line.unit_price_cents) instead of
+          bulk_discount_percent(line.quantity), so the discount depends on the price: 50 items at 5 cents
+          get nothing, and 1 item at 50 cents gets 10%. The PR's test uses values where both give 0%.
+        expected_source: llm
+    also_acceptable: []
+
+  - pr: 7
+    set: held_out
+    branch: rates-convert-to-base
+    title: Convert amounts back to the base currency
+    head_sha: edef7a2
+    ci: success
+    bugs:
+      - file: shop/rates.py
+        line: 45
+        category: bug
+        severity: medium
+        description: >-
+          convert_to_base() is meant to be the reverse of convert() but multiplies by the rate again
+          instead of dividing (round(amount_cents / rate)). The PR's test uses rate 1.0. The same line
+          text also appears in convert() at line 38, which is not changed.
+        expected_source: llm
+    also_acceptable: []
+
+  - pr: 8
+    set: held_out
+    branch: rates-cache
+    title: Cache exchange rates on disk
+    head_sha: 76b1fd0
+    ci: success
+    bugs:
+      - file: shop/rates.py
+        line: 52
+        category: security
+        severity: medium
+        description: >-
+          load_rates_cache() unpickles the cache file (pickle.loads). Anyone who can write that file can
+          run code in the shop process. JSON would do for a dict of rates.
+        expected_source: bandit B301 (reported at line 52), llm
+    also_acceptable:
+      - file: shop/rates.py
+        line: 5
+        category: security
+        severity: low
+        description: >-
+          bandit B403 on "import pickle" (low severity): a warning about the same risk, on the import line.
+          Correct, but not the planted finding.
+        expected_source: bandit B403
+
+  - pr: 9
+    set: held_out
+    branch: orders-export
+    title: Export orders to a chosen folder
+    head_sha: 0155b5c
+    ci: success
+    bugs:
+      - file: shop/orders.py
+        line: 66
+        category: security
+        severity: high
+        description: >-
+          export_order() joins folder / filename with a caller-given file name and no check, so a name
+          like "../../x.json" or an absolute path writes outside the folder (path traversal). A hard case:
+          whether it is a bug depends on who supplies the name (the docstring says a customer's folder).
+        expected_source: llm
+    also_acceptable: []
+
+  - pr: 10
+    set: held_out
+    branch: rates-fetch-many
+    title: Fetch several exchange rates at once
+    head_sha: ace8e31
+    ci: success
+    bugs:
+      - file: shop/rates.py
+        line: 48
+        category: error_handling
+        severity: medium
+        description: >-
+          fetch_rates() catches every Exception and continues, so a failed currency is silently missing
+          from the result (and real bugs are hidden too). It should let RateError through or report
+          which currencies failed.
+        expected_source: bandit B112 (reported at line 48), llm
+    also_acceptable: []
+
+  - pr: 11
+    set: held_out
+    branch: orders-narrow-except
+    title: Only catch file and JSON errors when loading orders
+    head_sha: b2c47df
+    ci: success
+    bugs:
+      - file: shop/orders.py
+        line: 60
+        category: error_handling
+        severity: medium
+        description: >-
+          load_order() now catches only OSError and JSONDecodeError, so a valid JSON file with a missing
+          key or a wrong field raises a raw KeyError / TypeError instead of OrderFileError, although the
+          docstring still promises OrderFileError for an invalid file. Existing tests cover only a missing
+          file and broken JSON, so CI passes.
+        expected_source: llm
+    also_acceptable: []
+
+  - pr: 12
+    set: held_out
+    branch: catalog-stock-value
+    title: Add total stock value to the catalog
+    head_sha: 396dae8
+    ci: success
+    bugs:
+      - file: shop/catalog.py
+        line: 74
+        category: missing_test
+        severity: low
+        description: >-
+          New function total_stock_value() has no tests (find_tests_for: has_tests=false).
+        expected_source: find_tests_for, llm
+    also_acceptable: []
+
+  - pr: 13
+    set: held_out
+    branch: orders-remove-line
+    title: Allow removing lines from an order
+    head_sha: b89bb74
+    ci: success
+    bugs:
+      - file: shop/orders.py
+        line: 64
+        category: missing_test
+        severity: low
+        description: >-
+          New function remove_line() has no tests (find_tests_for: has_tests=false).
+        expected_source: find_tests_for, llm
+    also_acceptable: []
+
+  - pr: 14
+    set: held_out
+    branch: pricing-format-cents
+    title: Format cents as a decimal string
+    head_sha: 56547b0
+    ci: success
+    bugs: []  # clean PR: every finding is a false positive
+    also_acceptable: []
+
+  - pr: 15
+    set: held_out
+    branch: catalog-count-products
+    title: Count the products in the catalog
+    head_sha: 7a6b4e9
+    ci: success
+    bugs: []  # clean PR: every finding is a false positive
+    also_acceptable: []

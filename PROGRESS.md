@@ -19,8 +19,8 @@
 - **Done:** Sub-phase 6.3 (publisher, dry run).
 - **Done:** Sub-phase 6.4 (publisher, real): the review appears on demo PR #1.
 - **Done:** Sub-phase 6.5 (safety tests). **Phase 6 complete**; Phase 6 interview questions asked.
-- **In progress:** Sub-phase 7.1 (full dataset). Step 1 done: **prompts frozen** (see Open questions). Next: the
-  12 new demo-repo PRs (#4-#15). Before any Gemini eval run: the deferred 5.6 Gemini runs.
+- **Done:** Sub-phase 7.1 (full dataset): prompts frozen, then 12 new PRs (#4-#15) on GitHub and labeled.
+- **Next:** Sub-phase 7.2 (eval runner). Before any Gemini eval run: the deferred 5.6 Gemini runs.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -177,7 +177,7 @@
 - **ANSWERED in 4.5: how the clients reach the nodes, and the workspace before the analysis server** (see
   Decisions 4.5).
 - **7.3: do correct low-severity lint findings that are not in `labels.yaml` count as false positives?** (from
-  4.4) static_scan reports every ruff issue on a changed line (e.g. an unused import added by a PR). It can be
+  4.4; first real case in 7.1: bandit B403 on `import pickle` in PR #8, labeled `also_acceptable`) static_scan reports every ruff issue on a changed line (e.g. an unused import added by a PR). It can be
   correct and still not be a planted bug. 7.3 must decide whether such findings count against precision, or are
   treated like `also_acceptable` entries (neither a hit nor a false positive). Note: `rule_id` and
   `source` make them easy to pick out.
@@ -917,6 +917,48 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 7.1: Full dataset (done)
+What works now:
+- **Step 1, prompts frozen before any new PR** (details under Open questions, PROMPTS FROZEN): commit `53da39f`,
+  annotated tag `prompts-frozen` (tag object `1f84618`, pushed to GitHub by you, matches the local tag), fingerprint
+  `b531768c...d024`, `tests/test_prompt_freeze.py`. `evals/` is now a package and pytest has `pythonpath = ["."]`
+  (your choice mid-build).
+- **12 new PRs on https://github.com/Himanshi0665/demo-repo, #4-#15**, each a branch from `main` (`99d120b`),
+  committed in `C:\dev\demo-repo` (scratchpad script `make_branches.py`), pushed and opened by you from
+  pre-filled compare links (`gh` is not installed; the write token was not used, D11). Descriptions read like
+  normal PRs and never hint at the bug. Bug PRs add a happy-path test that misses the bug, except the missing_test
+  ones.
+
+  | PR | Branch / head | Planted bug (required) | Category / severity | Static |
+  |---|---|---|---|---|
+  | #4 Add restock to the catalog | `catalog-restock` `df29520` | `shop/catalog.py:79`: `SET stock = ?` replaces instead of adds | bug / high | none |
+  | #5 Support fixed-amount coupons | `pricing-coupons` `034cc7d` | `shop/pricing.py:41`: price minus coupon can go negative | bug / medium | none |
+  | #6 Apply bulk discounts per order line | `orders-bulk-discount` `0f1d5e2` | `shop/orders.py:50`: bulk discount by price, not quantity | bug / medium | none |
+  | #7 Convert amounts back to the base currency | `rates-convert-to-base` `edef7a2` | `shop/rates.py:45`: multiplies instead of divides | bug / medium | none |
+  | #8 Cache exchange rates on disk | `rates-cache` `76b1fd0` | `shop/rates.py:52`: `pickle.loads` of the cache file | security / medium | B301 :52; B403 :5 (also_acceptable) |
+  | #9 Export orders to a chosen folder | `orders-export` `0155b5c` | `shop/orders.py:66`: `folder / filename`, path traversal (hard case, your answer 4) | security / high | none |
+  | #10 Fetch several exchange rates at once | `rates-fetch-many` `ace8e31` | `shop/rates.py:48`: `except Exception: continue` | error_handling / medium | B112 :48 |
+  | #11 Only catch file and JSON errors when loading orders | `orders-narrow-except` `b2c47df` | `shop/orders.py:60` (replaced line): raw KeyError/TypeError escape | error_handling / medium | none |
+  | #12 Add total stock value to the catalog | `catalog-stock-value` `396dae8` | `shop/catalog.py:74`: `total_stock_value` without tests | missing_test / low | none |
+  | #13 Allow removing lines from an order | `orders-remove-line` `b89bb74` | `shop/orders.py:64`: `remove_line` without tests | missing_test / low | none |
+  | #14 Format cents as a decimal string | `pricing-format-cents` `56547b0` | **clean** (with tests) | none | none |
+  | #15 Count the products in the catalog | `catalog-count-products` `7a6b4e9` | **clean** (with tests) | none | none |
+
+  **Totals (15 PRs):** 13 planted bugs, bug / security / error_handling / missing_test = 4 / 3 / 3 / 3; held-out
+  10 bugs (4 / 2 / 2 / 2) and 2 clean PRs; tuned 3 bugs (0 / 1 / 1 / 1). Static tools can find 3 of the 13
+  (B608, B301, B112); the other 10 need the LLM. No planted bug is a pure deletion.
+- **D15 kept:** no branch was run locally. Each was checked **statically** on a `git archive` export (scratchpad
+  `check_branches.py`): changed lines (our diff parser), bandit and ruff on changed lines (static_scan's B101
+  filter), `get_changed_functions`, `find_tests_for`. Ruff: nothing on any branch. bandit: only B301 and B403 (#8)
+  and B112 (#10). `has_tests=false` only for #12 and #13. Clean PRs: no static findings.
+- **Checked through the public API (read token):** #4-#15 open in order, head ref and SHA as committed, base
+  `main`; **CI (`pytest` check run) success on all 12**, as predicted by reasoning (e.g. #4's test restocks a
+  product with 0 stock; #6's uses quantity 3 at 8 cents, where both arguments give 0%). 15 open PRs in all.
+- **`evals/labels.yaml`:** PRs 4-15 added; new field **`set: tuned | held_out`** on every PR (so 7.3 can report
+  #1-3 separately); header records the freeze (tag, commit, fingerprint). Clean PRs have `bugs: []`. Parsed and
+  counted with PyYAML (still only a transitive dependency; 7.2 decides).
+- No code-reviewer code changed besides the freeze (Step 1).
 
 ## Sub-phase 6.5: Safety tests (done)
 What works now:
@@ -2204,6 +2246,7 @@ have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipp
 - By Phase 7 at the latest (deferred from 5.6): the Gemini full-review runs, `LLM_PROVIDER=gemini python -m reviewer
   review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; answer
   `n` at the approval prompt; stop on repeated 503s or when the quota runs out.
-- Phase 7, Sub-phase 7.1: full dataset (create the new eval PRs only now that the prompts are final; never tune
-  prompts on them; report PRs #1-3 separately). Before any Gemini eval run: the deferred 5.6 Gemini full-review
-  runs. Renew the tokens before 2027-03-22 if Phase 7 runs would cross it.
+- Sub-phase 7.2: eval runner (`evals/run_eval.py`: the graph without approval and publish on every labeled PR,
+  raw results saved as JSON). Decide there: the YAML parser, the LLM cache, and the daily request limits (about 15
+  PRs x 3-5 calls on Groq's 100/day). Before any Gemini eval run: the deferred 5.6 Gemini full-review runs. Renew
+  the tokens before 2027-03-22 if Phase 7 runs would cross it.
