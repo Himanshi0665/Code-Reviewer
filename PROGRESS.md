@@ -31,7 +31,8 @@
   in `evals/RESULTS.md`. **Phase 7 complete**; Phase 7 interview questions asked.
 - **Done (pending your GitHub check):** Sub-phase 8.1 (architecture diagram): `docs/architecture.md`, two Mermaid
   diagrams. "Done when: it renders on GitHub" is checked by you after pushing (the repo is private; the public API
-  answers 404).
+  answers 404). **You confirmed: the diagrams render correctly on GitHub.**
+- **Done:** Sub-phase 8.2 (README), approved by you with three small changes; screenshot added.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1005,6 +1006,42 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 8.2: README (done; approved by you)
+- **`README.md`** (new, ~280 lines), in the spec's order plus your additions: summary; headline with counts,
+  held-out only (7 of 10 found, 7 of 9 findings right, no false alarm on the 2 clean PRs); the real posted review on
+  demo PR #1 (link) and a screenshot (`docs/images/review-pr1.png`, saved by you); why; architecture (both diagrams
+  copied byte for byte from `docs/architecture.md` by a script); key design decisions (D1-D18 in three groups, with
+  why gpt-oss-120b is the default, linking to the 7.4 comparison); setup (both tokens' exact permissions, incl.
+  "Pull requests: Read and write" for the write token, the 6.4 403 lesson); usage (dry run, y/n/e, real
+  publishing for one command, overrides, the GitHub server's stderr lines described as harmless, the evals
+  commands); security model; evaluation results (a table copied from RESULTS.md, the judge trade-off, the 6
+  lessons); limitations; Future Work (F1-F3 first, later F4-F7, the spec's Section 10, and your rule about new
+  held-out PRs); project layout; "How it was built" (AI-assisted with Claude Code; decisions, reviews and
+  evaluation choices made and checked by you); license.
+- **`LICENSE`** (new): MIT, 2026, Himanshi (your answer 4).
+- **`.env.example`** (your answer 5): the read-token comment now matches `docs/github_server.md` (public
+  repositories, read-only, no extra permissions; cloning needs no token). **Also changed (same reason, consistent
+  with your addition 3):** the write-token comment now names "Only select repositories: your demo repo; Pull
+  requests: Read and write" and the 403 without it.
+- **Checks:**
+  - `tests/test_architecture_md.py` extended (your 8.1 note): the README's flow names exactly the graph's nodes,
+    and the README's two mermaid blocks are identical to `docs/architecture.md`'s.
+  - `tests/test_readme_numbers.py` (new, your answer 1): every "N of M" in the README, with its percentage if any,
+    must appear in `RESULTS.md` (whitespace and bold ignored). **Limit:** it catches invented figures, not a real
+    RESULTS.md figure moved to the wrong place (two break-checks showed this: "7 of 8 (88%)" and "8 of 10 (80%)"
+    are real figures elsewhere in RESULTS.md, so swapping them in passed).
+  - Break-checks caught: a changed README diagram label, a renamed README node, a percentage rounded up, an
+    invented figure across a line break, a changed count without a percentage.
+  - The test count in the README is "over 1,000" so it cannot go stale.
+- **Your review changes (approved with them):** PowerShell forms next to the bash one-command overrides
+  (`$env:X="..."; ...; Remove-Item Env:X`); a "Built with" line near the top; the gpt-oss-20b figure in Key design
+  decisions is now the held-out one ("9 of 12 held-out PRs"), so the README always refers to the held-out set. The
+  `.env.example` write-token comment update is kept (your decision).
+- **Screenshot `docs/images/review-pr1.png`** (yours, 1120x769 PNG): the inline comment on line R55 of
+  `shop/catalog.py` ("medium · security (bandit B608)", the message, the evidence line). Checked before committing:
+  it matches the README's alt text, shows no token or private detail (only your public username and avatar), and
+  has no text or EXIF metadata chunks.
 
 ## Sub-phase 8.1: Architecture diagram (done; rendering checked by you on GitHub)
 - **`docs/architecture.md`** (new), plain Mermaid (`flowchart`, `subgraph`, `classDef`, quoted labels):
