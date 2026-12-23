@@ -22,7 +22,7 @@
 - **Done:** Sub-phase 7.1 (full dataset): prompts frozen, then 12 new PRs (#4-#15) on GitHub and labeled.
 - **Done:** Sub-phase 7.2 (eval runner): the full Groq run is complete (first run plus one resume, 2026-12-23),
   `evals/results/groq-20261223T103706Z.json`, 13 of 15 PRs reviewed, #4 and #11 not reviewed (reviewer errors).
-  Before any Gemini eval run (7.4): the deferred 5.6 Gemini runs.
+  Before any Gemini eval run (7.4): the deferred 5.6 Gemini runs (third try on 2026-12-23 also blocked by 503s).
 - **Done:** Sub-phase 7.3 (metrics, offline), built while the 7.2 resume waits for Groq's quota (your decision).
   Tested on the partial results file; **the final numbers come after the 7.2 resume.**
 
@@ -159,6 +159,14 @@
     1-3 came from the cache (yesterday's replies) and round 4 failed: first two 60 s timeouts then 503; then one
     timeout and two 503s, all "This model is currently experiencing high demand". Up to 6 requests used. Stopped
     as agreed (repeated 503s). The pacing worked (it waited 8 s between retries).
+  - **Third try, 2026-12-23 18:31 local (13:01 UTC), after the Groq eval (AI Studio showed 6/20; your request):**
+    PR #1 first, `LLM_PROVIDER=gemini python -m reviewer review Himanshi0665/demo-repo 1 --debug`, `n` piped to
+    the approval prompt, `PUBLISH_DRY_RUN=true`, cache on. Rounds 1-3 again from the cache; **round 4: three 503s
+    in a row** ("This model is currently experiencing high demand"), 2 s and 4 s backoff plus the 13 s pacing
+    gap, then "gemini is unavailable (HTTP 503) after 2 retries". The review stopped before approval (nothing
+    could be posted). **Stopped as agreed (repeated 503s):** PRs #2, #3 and the `MAX_AGENT_ROUNDS=2` check not
+    started. Up to 3 more requests used (about 9 of 20 that day). **Still deferred; still required before any
+    Gemini eval run (7.4).** Same failure point all three times: the first uncached request on PR #1.
   - **Rounds matter for the 20/day limit (your note):** on PR #1 Gemini reached **investigate round 4** (rounds
     1-3: `find_tests_for`, `read_code`, `read_code`, no report yet), while **Groq needed 1 call in 5.6** (2 in
     5.3). At 4+ calls per PR (plus a judge call when there are LLM findings) Gemini's 20 per day covers only about
