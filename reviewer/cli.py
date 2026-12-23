@@ -9,12 +9,17 @@ The repo must be in ALLOWED_REPOS. That is checked before any server starts (4.5
 
 Output (5.6): the final findings grouped by severity, then one line with the LLM calls, tokens and total time.
 `--debug` adds the findings validate dropped, with their reasons.
+
+Approval (6.1): when there are findings, the report is printed and the CLI asks "Publish this review? [y/n]"
+(y/yes/n/no, any letter case; anything else asks again). End of input counts as "no", the safe answer. The time
+spent waiting for the answer is not part of "Total time".
 """
 
 import argparse
 import asyncio
 import sys
 import unicodedata
+from collections.abc import Callable
 from time import monotonic
 
 from pydantic import ValidationError
@@ -24,20 +29,26 @@ from reviewer.graph import run_review
 from reviewer.llm import LLM, LLMError, create_llm
 from reviewer.logging_setup import setup_logging
 from reviewer.mcp_clients import MCPConnectionError, MCPToolError
+from reviewer.nodes.approval import PublishError
 from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError
 from reviewer.nodes.static_scan import StaticScanError
-from reviewer.state import Finding, PRRef, ReviewState
+from reviewer.state import Approval, Finding, PRRef, ReviewState
 
 # Errors with a clean, safe message of our own: printed as one line, exit code 1. Clearer wording per case
 # comes in 4.6. Anything else is a bug and keeps its traceback.
 KNOWN_ERRORS = (ConfigError, MCPConnectionError, MCPToolError, FetchPRError, CheckoutError, StaticScanError,
-                LLMError)
+                LLMError, PublishError)
 SEVERITIES = ("high", "medium", "low")
 
 
 NO_PYTHON_FILES = "No Python files changed in this PR; nothing to review (only .py files are reviewed, D13)."
 INTERRUPTED = "Interrupted: review stopped."
+PROMPT = "Publish this review? [y/n] "
+YES, NO = frozenset({"y", "yes"}), frozenset({"n", "no"})
+NOTHING_TO_PUBLISH = "Nothing to publish."
+REJECTED = "Rejected: nothing was published."
+APPROVED_DRY_RUN = "Approved. Dry run (PUBLISH_DRY_RUN=true): nothing was posted."
 INTERRUPTED_EXIT_CODE = 130  # the usual exit code after Ctrl+C
 
 
@@ -114,6 +125,33 @@ def format_report(state: ReviewState, debug: bool = False) -> str:
     return "\n".join(lines)
 
 
+def ask_approval(state: ReviewState, debug: bool = False, read: Callable[[str], str] | None = None) -> Approval:
+    """Print the report (escaped like every report, D14) and ask until the answer is yes or no."""
+    print(format_report(state, debug=debug))
+    print()
+    while True:
+        try:
+            answer = (read or input)(PROMPT).strip().lower()
+        except EOFError:  # stdin closed (e.g. piped input ran out): never publish without a yes
+            print()
+            print("No answer (end of input): treated as no.")
+            return "rejected"
+        if answer in YES:
+            return "approved"
+        if answer in NO:
+            return "rejected"
+        print("Please answer y or n.")
+
+
+def outcome(state: ReviewState) -> str | None:
+    """One line on what happened after the report (None when no Python files changed: the report says so)."""
+    if not state["changed_files"]:
+        return None
+    if not state["final_findings"]:
+        return NOTHING_TO_PUBLISH
+    return APPROVED_DRY_RUN if state.get("approval") == "approved" else REJECTED
+
+
 def format_stats(llm: LLM, seconds: float) -> str:
     return (f"LLM {llm.provider.name} {safe(llm.model)}: {llm.calls} call(s) (+{llm.cache_hits} from cache), "
             f"{llm.tokens:,} tokens. Total time {seconds:.1f} s.")
@@ -139,18 +177,31 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_logging("INFO")
     started = monotonic()
+    waited = []  # seconds spent at the prompt; not part of the review time
+
+    def ask(state: ReviewState) -> Approval:
+        asked_at = monotonic()
+        try:
+            return ask_approval(state, debug=args.debug)
+        finally:
+            waited.append(monotonic() - asked_at)
+
     try:
         settings = load_settings()
         check_allowed(settings, pr)  # before any server starts
         llm = create_llm(settings)  # a missing API key is reported before any server starts
-        state = asyncio.run(run_review(settings, pr, llm))
+        state = asyncio.run(run_review(settings, pr, llm, ask))
     except (NotAllowedError, *KNOWN_ERRORS) as exc:
         print(f"Error: {safe(str(exc))}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:  # asyncio.run cancels the review first, so both servers are closed (4.6)
         print(INTERRUPTED, file=sys.stderr)
         return INTERRUPTED_EXIT_CODE
-    print(format_report(state, debug=args.debug))
+    if not waited:  # nothing to approve: the report was not shown yet
+        print(format_report(state, debug=args.debug))
+    line = outcome(state)
+    if line:
+        print(line if waited else f"\n{line}")
     print()
-    print(format_stats(llm, monotonic() - started))
+    print(format_stats(llm, monotonic() - started - sum(waited)))
     return 0

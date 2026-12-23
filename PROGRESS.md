@@ -11,10 +11,18 @@
 - **Done:** Sub-phase 5.3 (node: investigate)
 - **Done:** Sub-phase 5.4 (validate: code checks)
 - **Done:** Sub-phase 5.5 (validate: LLM check)
-- **In progress:** Sub-phase 5.6 (wire into graph and CLI). Built and committed as part 1 (Groq verified); Gemini
-  pacing added; **the Gemini runs are next, on a fresh day's quota** (see Open questions).
+- **In progress, Gemini runs pending:** Sub-phase 5.6 (wire into graph and CLI). Built and committed as part 1
+  (Groq verified); Gemini pacing added. Gemini's quota is used up until midnight Pacific time (about 1:30 PM IST);
+  the runs are done after that (see Open questions).
+- **Done:** Sub-phase 6.1 (approval node), started while 5.6's Gemini runs wait (your decision).
+- **Next:** finish 5.6 (Gemini runs), then Sub-phase 6.2 (edit option).
 
 ## Open questions
+- **RULE for 6.3-6.5: "What you see is what gets posted" (your rule, 6.1).** The findings shown at the approval
+  prompt are exactly the ones published, with nothing re-run or changed in between (6.2's edits are the only
+  change, and they are shown again before the next question). **6.5 must test it.** Today: `ask` gets the paused
+  state from the checkpoint, and publish reads the same `final_findings` from it after the resume (a 6.1 test
+  checks they are equal).
 - **ANSWERED in 5.5: the judge rejected PR #2's planted bug** (`shop/orders.py:68`), reason *"Speculative about
   required behavior; code alone doesn't prove missing error handling is a bug."* Root cause: the judge prompt did
   not define the categories, so it judged "is missing error handling a bug?" by its own standard (and its +-5
@@ -110,9 +118,8 @@
   `source` make them easy to pick out.
 - **ANSWERED in 4.4: `Finding` gets an optional `rule_id`** (see Decisions 4.4). It was left out in 4.1 (approved),
   because Section 4.4's format has no such field.
-- **6.1 MUST pass `reviewer.state.CHECKPOINT_TYPES` to the checkpointer's serializer:**
-  `InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES))` (or the same `serde` on any
-  other checkpointer). The list was added in 4.1 (approved). Background below.
+- **ANSWERED in 6.1: the checkpointer's serializer allows `CHECKPOINT_TYPES`**
+  (`graph.new_checkpointer()`; a strict-mode test checks Finding and DroppedFinding come back as themselves).
 - **Background (found in 4.1): LangGraph will block our model types in checkpoints unless they are allow-listed.**
   Restoring `PRRef` / `PRInfo` / `Finding` from a checkpoint works in langgraph 1.3.2, but it logs
   `Deserializing unregistered type reviewer.state.PRRef from checkpoint. This will be blocked in a future
@@ -678,6 +685,29 @@
     without `Retry-After` now waits 30 s (`RATE_LIMIT_WAIT_SECONDS`, was 2 s then 4 s); 503/504/timeouts keep 2 s
     then 4 s; `Retry-After` is still used when sent (capped at 30 s). **A Gemini review takes about 1-2 minutes.**
 
+- **6.1, approval node (plan approved):** `reviewer/nodes/approval.py`.
+  - **Graph:** ... validate -> **human_approval** -> **publish** -> END. No findings -> END after validate, with no
+    question (your answer 2); "rejected" -> END after human_approval.
+  - **Checkpointer:** `InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES))`
+    (`new_checkpointer()`), the 4.1 MUST. In memory is enough: the CLI process lives from the pause to the resume.
+    A new `thread_id` (uuid4) per review.
+  - **human_approval:** `interrupt({"findings": N})` (a JSON-only payload, as the docs advise), then
+    `{"approval": answer}`. Nothing comes before `interrupt()`, because the node runs again from its start on
+    resume (docs). An answer other than "approved"/"rejected" raises `ValueError` (only our CLI resumes).
+  - **publish (stand-in until 6.3/6.4, your answer 3):** dry run -> posts nothing; `PUBLISH_DRY_RUN=false` ->
+    `PublishError("Real publishing comes in Sub-phase 6.4; set PUBLISH_DRY_RUN=true.")`. `ReviewContext.dry_run`.
+  - **`run_review(settings, pr, llm, ask)`:** on a pause it calls `ask(paused state)` and resumes with
+    `Command(resume=answer)` on the same `thread_id`, **passing the runtime context again** (found by experiment:
+    the context is not checkpointed, and without it `runtime.context` is `None` after the resume). The MCP servers
+    stay open during the question.
+  - **CLI:** the report (the same `safe()` escaping, D14) is printed, then `Publish this review? [y/n]`. `y`/`yes`/
+    `n`/`no` in any letter case (your addition); anything else asks again ("Please answer y or n."); end of input
+    -> "No answer (end of input): treated as no." Outcome lines: "Rejected: nothing was published." / "Approved.
+    Dry run (PUBLISH_DRY_RUN=true): nothing was posted." / "Nothing to publish." The time at the prompt is left out
+    of "Total time". `e` comes in 6.2 (your answer 1). `PublishError` is a known error (one line, exit 1). Ctrl+C at
+    the prompt -> "Interrupted: review stopped.", exit 130, servers closed by the `async with`.
+  - Found: `Command(resume=None)` fails inside langgraph 1.3.2 (`UnboundLocalError`); our CLI never sends it.
+
 ## Known limitations
 - **The judge is the same model that made the findings (your note, 5.5): self-agreement bias.** It may accept
   its own model's mistakes too easily (and, as on PR #2, it can also be stricter than the finder). Phase 7 can
@@ -743,6 +773,27 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 6.1: Approval node (done)
+What works now:
+- Pause for approval, resume, and the stand-in publish (design under Decisions 6.1).
+- **Done when: `n` ends with nothing published and `y` continues to publish (dry run).** Live, Groq from the cache
+  (0 LLM calls), demo PR #1 with the answer piped in:
+  - `n` -> the report, then "Rejected: nothing was published.", exit 0;
+  - `y` -> "Approved. Dry run (PUBLISH_DRY_RUN=true): nothing was posted.", exit 0;
+  - no input (end of input) -> "No answer (end of input): treated as no." and "Rejected: nothing was published."
+- **Tests (839 + 1 = 840 passed; ruff and bandit clean):** `tests/test_approval.py` (10: the publish stand-in in dry
+  run and refusing real publishing, the pause payload and resume, 5 bad answers refused, the checkpointer in strict
+  mode); `tests/test_graph.py` (+5: approved publishes and rejected does not, the paused state equals what publish
+  gets, findings restored as `Finding`, the context passed again on resume, no findings -> no question,
+  `PUBLISH_DRY_RUN` reaches publish, a new thread per review; the PR #1 graph test now pauses and is resumed);
+  `tests/test_cli.py` (+9 kinds: yes in 5 forms, no in 5 forms, other answers ask again, end of input = no, Ctrl+C at
+  the prompt, the report escaped before the question, no question without findings, `PublishError` in one line).
+- **Break-checks** (each made a test fail, then restored): publish even when rejected; ask with no findings; the
+  context not passed on resume; end of input approves; an empty answer approves; real publishing allowed; the
+  default serializer (first missed: the "unregistered type" warning is logged once per process, so the test now
+  uses strict mode in a fresh process).
+- **Not checked live:** a real Ctrl+C at the prompt (covered by a test that raises KeyboardInterrupt from `input`).
 
 ## Sub-phase 5.6: Wire into graph and CLI (in progress: Gemini runs next)
 What works now:
@@ -1887,6 +1938,8 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- Finish Sub-phase 5.6 on a fresh Gemini quota: `LLM_PROVIDER=gemini python -m reviewer review
-  Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; budget about 11
-  of 20 requests. Then mark 5.6 done and ask the Phase 5 interview questions.
+- Finish Sub-phase 5.6 after Gemini's quota resets (midnight Pacific, about 1:30 PM IST): `LLM_PROVIDER=gemini python
+  -m reviewer review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with
+  `MAX_AGENT_ROUNDS=2`; budget about 11 of 20 requests. **Since 6.1 the CLI asks for approval: answer `n`** (or pipe
+  `n`). Then mark 5.6 done and ask the Phase 5 interview questions.
+- Then Sub-phase 6.2: edit option (`e`: remove findings by number, edit a message, then ask again).

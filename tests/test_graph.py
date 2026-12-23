@@ -1,4 +1,4 @@
-"""4.5/5.6: the graph (fetch_pr -> checkout -> static_scan -> investigate -> validate) and run_review, offline."""
+"""4.5/5.6/6.1: the graph (fetch_pr -> ... -> validate -> human_approval -> publish) and run_review, offline."""
 
 import asyncio
 import ctypes
@@ -11,13 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from langgraph.types import Command
 from mcp import Client
 
 from analysis_server import server
 from reviewer import graph as graph_module
 from reviewer import mcp_clients
 from reviewer.config import load_settings
-from reviewer.graph import ReviewContext, build_graph, run_review
+from reviewer.graph import ReviewContext, build_graph, new_checkpointer, run_review
 from reviewer.llm import LLMReply, ToolCall
 from reviewer.state import DroppedFinding, Finding, PRRef
 
@@ -46,14 +47,23 @@ class RecordedGitHub:
 LLM, ROUNDS = object(), 8  # the fake nodes only pass them on
 
 
-def context_for(github, analysis, workspace_dir, llm=LLM):
-    return ReviewContext(github=github, analysis=analysis, workspace_dir=workspace_dir, llm=llm, max_rounds=ROUNDS)
+class Calls(list):
+    """The recorded node calls; `findings` is what the fake validate returns."""
+
+
+def context_for(github, analysis, workspace_dir, llm=LLM, dry_run=True):
+    return ReviewContext(github=github, analysis=analysis, workspace_dir=workspace_dir, llm=llm, max_rounds=ROUNDS,
+                         dry_run=dry_run)
+
+
+def never_ask(state):
+    raise AssertionError("ask must not be called")
 
 
 @pytest.fixture
 def fake_nodes(monkeypatch):
     """Replace the five node functions; record the order and what each received from the context."""
-    calls = []
+    calls = Calls()
 
     async def fetch_pr(state, github):
         calls.append(("fetch_pr", github, dict(state)))
@@ -73,13 +83,21 @@ def fake_nodes(monkeypatch):
 
     async def validate(state, analysis, llm):
         calls.append(("validate", (analysis, llm), dict(state)))
-        return {"final_findings": [], "dropped_findings": []}
+        return {"final_findings": list(calls_findings), "dropped_findings": []}
+
+    def publish(state, dry_run):
+        calls.append(("publish", dry_run, dict(state)))
+        return {}
+
+    calls_findings = []  # what the fake validate returns; a test may fill it
+    calls.findings = calls_findings
 
     monkeypatch.setattr(graph_module, "fetch_pr", fetch_pr)
     monkeypatch.setattr(graph_module, "checkout", checkout)
     monkeypatch.setattr(graph_module, "static_scan", static_scan)
     monkeypatch.setattr(graph_module, "investigate", investigate)
     monkeypatch.setattr(graph_module, "validate", validate)
+    monkeypatch.setattr(graph_module, "publish", publish)
     return calls
 
 
@@ -136,9 +154,14 @@ async def test_full_graph_on_demo_pr1_offline(monkeypatch):
     llm = ScriptedLLM(tool_reply("report_findings", {"findings": [repeat, weak]}),
                       tool_reply("judge_findings", {"verdicts": [{"id": 1, "keep": False, "reason": "Fine."}]}))
 
+    config = {"configurable": {"thread_id": "pr1"}}
     async with Client(server.mcp) as analysis:
         context = context_for(RecordedGitHub(), analysis, FIXTURES, llm=llm)
-        final = await build_graph().ainvoke({"pr": PR1}, context=context)
+        graph = build_graph(checkpointer=new_checkpointer())
+        final = await graph.ainvoke({"pr": PR1}, config, context=context)
+        assert final["__interrupt__"][0].value == {"findings": 1}  # paused for approval (6.1)
+        final = await graph.ainvoke(Command(resume="rejected"), config, context=context)
+    assert final["approval"] == "rejected"
 
     assert final["pr_info"].head_sha.startswith("f9a83a2")
     assert final["changed_files"] == ["shop/catalog.py", "tests/test_catalog.py"]
@@ -168,7 +191,7 @@ async def test_run_review_creates_the_workspace_before_starting_servers(fake_nod
 
     monkeypatch.setattr(graph_module, "open_servers", fake_servers)
 
-    final = await run_review(settings, PR1, LLM)
+    final = await run_review(settings, PR1, LLM, never_ask)  # the fake validate finds nothing: no question
 
     assert started == [tmp_path / "ws" / "nested"]
     assert [dep for _, dep, _ in fake_nodes] == ["gh", tmp_path / "ws" / "nested", "an", ("an", LLM, 8),
@@ -228,7 +251,7 @@ async def test_cancelled_review_closes_both_servers(monkeypatch, tmp_path):
 
     monkeypatch.setattr(graph_module, "_fetch_pr", fetch_pr_that_waits)
 
-    task = asyncio.create_task(run_review(load_settings(env_file=None), PR1, LLM))
+    task = asyncio.create_task(run_review(load_settings(env_file=None), PR1, LLM, never_ask))
     await asyncio.wait_for(started.wait(), timeout=60)
     assert len(pids) == 2 and pids[0] != pids[1] and all(is_running(pid) for pid in pids)
 
@@ -240,3 +263,88 @@ async def test_cancelled_review_closes_both_servers(monkeypatch, tmp_path):
     while any(is_running(pid) for pid in pids) and time.monotonic() < deadline:
         await asyncio.sleep(0.1)
     assert not any(is_running(pid) for pid in pids)
+
+
+# --- 6.1: approval -----------------------------------------------------------------------------------------------
+
+
+F1 = Finding(file="a.py", line=1, category="bug", severity="high", message="m", evidence="e", source="llm")
+
+
+@pytest.fixture
+def fake_servers(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
+
+    @asynccontextmanager
+    async def servers(settings_arg, workspace_dir):
+        yield SimpleNamespace(github="gh", analysis="an")
+
+    monkeypatch.setattr(graph_module, "open_servers", servers)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer, published", [("approved", True), ("rejected", False)])
+async def test_run_review_asks_and_publishes_only_when_approved(fake_nodes, fake_servers, answer, published):
+    fake_nodes.findings.append(F1)
+    seen = []
+
+    def ask(state):
+        seen.append(state)
+        assert [name for name, _, _ in fake_nodes][-1] == "validate"  # paused before publish
+        return answer
+
+    final = await run_review(load_settings(env_file=None), PR1, LLM, ask)
+
+    assert len(seen) == 1 and seen[0]["final_findings"] == [F1]
+    assert isinstance(seen[0]["final_findings"][0], Finding)  # restored from the checkpoint as the real type
+    assert final["approval"] == answer
+    publish_calls = [c for c in fake_nodes if c[0] == "publish"]
+    assert bool(publish_calls) is published
+    if published:
+        _, dry_run, state = publish_calls[0]
+        assert dry_run is True  # from the context, passed again on resume
+        assert state["final_findings"] == seen[0]["final_findings"]  # what you see is what gets posted
+
+
+@pytest.mark.anyio
+async def test_no_findings_skips_approval_and_publish(fake_nodes, fake_servers):
+    final = await run_review(load_settings(env_file=None), PR1, LLM, never_ask)
+
+    assert "approval" not in final
+    assert [name for name, _, _ in fake_nodes] == ["fetch_pr", "checkout", "static_scan", "investigate", "validate"]
+
+
+@pytest.mark.anyio
+async def test_publish_dry_run_setting_reaches_the_node(fake_nodes, fake_servers, monkeypatch):
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+    fake_nodes.findings.append(F1)
+
+    await run_review(load_settings(env_file=None), PR1, LLM, lambda state: "approved")
+
+    assert [dry_run for name, dry_run, _ in fake_nodes if name == "publish"] == [False]
+
+
+@pytest.mark.anyio
+async def test_each_review_gets_its_own_thread(fake_nodes, fake_servers, monkeypatch):
+    threads = []
+    real_build = graph_module.build_graph
+
+    def recording_build(checkpointer=None):
+        graph = real_build(checkpointer=checkpointer)
+        original = graph.ainvoke
+
+        async def ainvoke(value, config=None, **kwargs):
+            threads.append(config["configurable"]["thread_id"])
+            return await original(value, config, **kwargs)
+
+        graph.ainvoke = ainvoke
+        return graph
+
+    monkeypatch.setattr(graph_module, "build_graph", recording_build)
+    fake_nodes.findings.append(F1)
+
+    await run_review(load_settings(env_file=None), PR1, LLM, lambda state: "rejected")
+    await run_review(load_settings(env_file=None), PR1, LLM, lambda state: "rejected")
+
+    assert len(threads) == 4 and threads[0] == threads[1] and threads[2] == threads[3] and threads[0] != threads[2]

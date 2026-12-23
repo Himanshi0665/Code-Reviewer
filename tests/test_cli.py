@@ -1,4 +1,5 @@
-"""4.5/5.6: the command line. run_review is replaced, so nothing starts and nothing touches the network."""
+"""4.5/5.6/6.1: the command line. run_review is replaced, so nothing starts and nothing touches the network.
+`input` is replaced too: answers come from a list."""
 
 import itertools
 import subprocess
@@ -46,20 +47,33 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_TESTONLY_cli_key_0123456789")
     monkeypatch.setenv("LLM_CACHE", "false")
     monkeypatch.delenv("LLM_MODEL", raising=False)
-    calls = []
+    calls, answers, prompts = [], ["y"], []
     result = {"state": final_state([B608]), "error": None}
 
-    async def fake_run_review(settings, pr, llm):
+    async def fake_run_review(settings, pr, llm, ask):
+        """Like run_review: asks only when there are findings, then sets the approval."""
         calls.append(pr)
         llm.calls, llm.cache_hits, llm.tokens = 3, 2, 4660  # as if the review used the LLM
         if result["error"]:
             raise result["error"]
-        return result["state"]
+        state = dict(result["state"])
+        if state["changed_files"] and state["final_findings"]:
+            state["approval"] = ask(state)
+        return state
 
-    clock = itertools.cycle([100.0, 124.06])  # start, end of each run
+    def fake_input(prompt):
+        prompts.append(prompt)
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    # start, prompt shown, answer given, end: 64.06 s in all, 40 s of it at the prompt
+    clock = itertools.cycle([100.0, 110.0, 150.0, 164.06])
     monkeypatch.setattr(cli, "monotonic", lambda: next(clock))
     monkeypatch.setattr(cli, "run_review", fake_run_review)
-    return SimpleNamespace(calls=calls, result=result)
+    monkeypatch.setattr("builtins.input", fake_input)
+    return SimpleNamespace(calls=calls, result=result, answers=answers, prompts=prompts)
 
 
 def test_review_prints_the_findings(env, capsys):
@@ -77,8 +91,11 @@ def test_review_prints_the_findings(env, capsys):
         "    B608 hardcoded_sql_expressions: Possible SQL injection.\n"
         "    > f\"SELECT ... WHERE name = '{name}'\"\n"
         "\n"
+        "Approved. Dry run (PUBLISH_DRY_RUN=true): nothing was posted.\n"
+        "\n"
         "LLM groq openai/gpt-oss-120b: 3 call(s) (+2 from cache), 4,660 tokens. Total time 24.1 s.\n"
     )
+    assert env.prompts == ["Publish this review? [y/n] "]  # the 40 s at the prompt are not in the total
 
 
 def test_no_findings(env, capsys):
@@ -86,7 +103,7 @@ def test_no_findings(env, capsys):
 
     assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
 
-    assert "\nFindings: none\n\nLLM groq" in capsys.readouterr().out
+    assert "\nFindings: none\n\nNothing to publish.\n\nLLM groq" in capsys.readouterr().out
 
 
 def test_allowed_repo_names_ignore_case(env):
@@ -282,6 +299,7 @@ def test_dropped_findings_only_with_debug(env, capsys):
     assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
     assert "Dropped" not in capsys.readouterr().out
 
+    env.answers.append("y")
     assert cli.main(["review", "Himanshi0665/demo-repo", "1", "--debug"]) == 0
     out = capsys.readouterr().out
     assert ("\nDropped (2):\n"
@@ -301,3 +319,90 @@ def test_missing_llm_key_is_reported_before_anything_starts(env, monkeypatch, ca
 
     assert env.calls == []
     assert capsys.readouterr().err.splitlines()[-1].startswith("Error: Missing required setting: GROQ_API_KEY")
+
+
+# --- 6.1: approval prompt -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", ["y", "Y", "yes", "YES", " Yes "])
+def test_yes_approves(env, capsys, answer):
+    env.answers[:] = [answer]
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    assert "Approved. Dry run (PUBLISH_DRY_RUN=true): nothing was posted." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("answer", ["n", "N", "no", "No", "NO"])
+def test_no_rejects(env, capsys, answer):
+    env.answers[:] = [answer]
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Rejected: nothing was published." in out and "Approved" not in out
+
+
+def test_other_answers_ask_again(env, capsys):
+    env.answers[:] = ["", "maybe", "e", "yess", "n"]
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert len(env.prompts) == 5 and out.count("Please answer y or n.") == 4
+    assert "Rejected: nothing was published." in out
+
+
+def test_end_of_input_means_no(env, capsys):
+    env.answers[:] = [EOFError()]
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "No answer (end of input): treated as no." in out and "Rejected: nothing was published." in out
+
+
+def test_ctrl_c_at_the_prompt_prints_one_line(env, capsys):
+    env.answers[:] = [KeyboardInterrupt()]
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 130
+
+    captured = capsys.readouterr()
+    assert captured.err.splitlines()[-1] == "Interrupted: review stopped." and "Traceback" not in captured.err
+    assert "Approved" not in captured.out and "Rejected" not in captured.out
+
+
+def test_report_is_shown_before_the_question_and_escaped(env, capsys, monkeypatch):
+    hostile = Finding(file="shop/x.py", line=3, category="bug", severity="low", message="m \x1b[2J\u202e",
+                      evidence="e", source="llm")
+    env.result["state"] = final_state([hostile], title="T \x1b[1A")
+    shown = []
+
+    def answer_after_looking(prompt):
+        shown.append(capsys.readouterr().out)  # what is on the screen when the question comes
+        return "n"
+
+    monkeypatch.setattr("builtins.input", answer_after_looking)
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    (before,) = shown
+    assert "PR #1: T \\x1b[1A" in before and "m \\x1b[2J\\u202e" in before  # D14 escaping, as before
+    assert "\x1b" not in before and "\u202e" not in before
+
+
+def test_no_question_without_findings(env, capsys):
+    env.result["state"] = final_state([])
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    assert env.prompts == []
+
+
+def test_publish_error_is_one_line(env, capsys):
+    env.result["error"] = cli.PublishError("Real publishing comes in Sub-phase 6.4; set PUBLISH_DRY_RUN=true.")
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 1
+
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "Error: Real publishing comes in Sub-phase 6.4; set PUBLISH_DRY_RUN=true.")
