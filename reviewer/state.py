@@ -116,6 +116,13 @@ class Review(_Model):
     comments: list[ReviewComment]
 
 
+class PostedReview(_Model):
+    """A review GitHub accepted (6.4): its id and its link."""
+
+    id: int
+    url: str = Field(pattern=r"^https://github\.com/")
+
+
 # Model types that may be restored from a checkpoint, as (module, class name) pairs.
 # 6.1 MUST pass this to the checkpointer: JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES).
 # Without it, langgraph 1.3.2 logs "Deserializing unregistered type ... will be blocked in a future
@@ -128,6 +135,7 @@ CHECKPOINT_TYPES: list[tuple[str, str]] = [
     (__name__, DroppedFinding.__name__),
     (__name__, ReviewComment.__name__),
     (__name__, Review.__name__),
+    (__name__, PostedReview.__name__),
 ]
 
 
@@ -145,3 +153,4 @@ class ReviewState(TypedDict, total=False):
     dropped_findings: list[DroppedFinding]  # validate: every dropped LLM finding with its reason (for 7.5)
     approval: Approval | None  # human_approval
     review: Review  # publish: the formatted review (6.3); in a dry run it is only printed
+    posted: PostedReview  # publish: the review GitHub accepted (6.4; not in a dry run)

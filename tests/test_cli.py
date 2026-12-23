@@ -16,7 +16,7 @@ from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError, GitHubAuthError, PRNotFoundError
 from reviewer.nodes.static_scan import StaticScanError
 from reviewer.publisher import build_review, format_dry_run
-from reviewer.state import DroppedFinding, Finding, PRInfo, PRRef
+from reviewer.state import DroppedFinding, Finding, PostedReview, PRInfo, PRRef
 
 PR1 = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
 SHA = "f9a83a2c88ab287eb1cb8a0e48f07b75d182da23"
@@ -41,7 +41,8 @@ def final_state(findings=(), title="Add exact name lookup to the catalog", files
 def env(monkeypatch, tmp_path):
     """No .env, an allow-list with demo-repo, and a fake run_review that records its calls."""
     monkeypatch.chdir(tmp_path)  # load_settings() reads ./.env; there is none here
-    for key in ("GITHUB_READ_TOKEN", "GITHUB_WRITE_TOKEN", "GITHUB_MCP_SERVER_PATH", "WORKSPACE_DIR"):
+    for key in ("GITHUB_READ_TOKEN", "GITHUB_WRITE_TOKEN", "GITHUB_MCP_SERVER_PATH", "WORKSPACE_DIR",
+                "PUBLISH_DRY_RUN"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ALLOWED_REPOS", "Himanshi0665/demo-repo")
     monkeypatch.setenv("LLM_PROVIDER", "groq")
@@ -49,7 +50,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("LLM_CACHE", "false")
     monkeypatch.delenv("LLM_MODEL", raising=False)
     calls, answers, prompts = [], ["y"], []
-    result = {"state": final_state([B608]), "error": None, "publish": False}
+    result = {"state": final_state([B608]), "error": None, "publish": False, "posted": None}
 
     async def fake_run_review(settings, pr, llm, ask):
         """Like run_review: asks only when there are findings, then sets the approval."""
@@ -62,6 +63,8 @@ def env(monkeypatch, tmp_path):
             state["approval"] = ask(state)
         if result["publish"] and state.get("approval") == "approved":  # the real dry-run publish node (6.3)
             state["review"] = build_review(state)
+        if result["posted"] and state.get("approval") == "approved":  # as if posted to GitHub (6.4)
+            state["review"], state["posted"] = build_review(state), result["posted"]
         return state
 
     def fake_input(prompt):
@@ -118,6 +121,42 @@ def test_dry_run_review_is_printed_only_after_approval(env, capsys, answer):
         assert "\x1b" not in out and "\u200b" not in out
     else:
         assert "Review summary" not in out
+
+
+def test_real_publishing_needs_the_write_token_before_anything_starts(env, capsys, monkeypatch):
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 1
+
+    assert env.calls == []  # run_review (and so the servers and the LLM) never started
+    assert capsys.readouterr().err == "Error: Missing required setting: GITHUB_WRITE_TOKEN (add it to .env)\n"
+
+
+def test_real_publishing_asks_to_post_and_prints_the_link(env, capsys, monkeypatch):
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+    monkeypatch.setenv("GITHUB_WRITE_TOKEN", "github_pat_TESTONLY_cli_write_0123456789abcdef")
+    url = "https://github.com/Himanshi0665/demo-repo/pull/1#pullrequestreview-9"
+    env.result["posted"] = PostedReview(id=9, url=url)
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert env.prompts == ["Post this review to GitHub? [y/n/e] "]
+    assert f"\nPublished: {url}\n" in out
+    assert "Dry run" not in out and "Review summary" not in out  # the dry-run text is not printed
+    assert "github_pat_" not in out
+
+
+def test_real_publishing_rejected_posts_nothing(env, capsys, monkeypatch):
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+    monkeypatch.setenv("GITHUB_WRITE_TOKEN", "github_pat_TESTONLY_cli_write_0123456789abcdef")
+    env.result["posted"] = PostedReview(id=9, url="https://github.com/x/y/pull/1")
+    env.answers[:] = ["n"]
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Rejected: nothing was published." in out and "Published" not in out
 
 
 def test_no_findings(env, capsys):
@@ -422,12 +461,13 @@ def test_no_question_without_findings(env, capsys):
 
 
 def test_publish_error_is_one_line(env, capsys):
-    env.result["error"] = cli.PublishError("Real publishing comes in Sub-phase 6.4; set PUBLISH_DRY_RUN=true.")
+    env.result["error"] = cli.PublishError("GitHub refused the review (HTTP 422, validation failed): \x1b[2J. "
+                                           "Nothing was posted.")
 
     assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 1
 
-    assert capsys.readouterr().err.splitlines()[-1] == (
-        "Error: Real publishing comes in Sub-phase 6.4; set PUBLISH_DRY_RUN=true.")
+    assert capsys.readouterr().err.splitlines()[-1] == (  # GitHub's text is escaped like all untrusted text
+        "Error: GitHub refused the review (HTTP 422, validation failed): \\x1b[2J. Nothing was posted.")
 
 
 # --- 6.2: edit dialog ---------------------------------------------------------------------------------------------

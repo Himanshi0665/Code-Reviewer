@@ -1,12 +1,15 @@
 """6.1/6.2: the human_approval (with edits) and publish nodes. Pause/resume through the graph is tested in test_graph.py."""
 
+import json
 import os
 import subprocess
 import sys
 
+import httpx
 import pytest
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
+from pydantic import SecretStr
 
 from reviewer.graph import new_checkpointer
 from reviewer.nodes.approval import (
@@ -18,7 +21,7 @@ from reviewer.nodes.approval import (
     publish,
 )
 from reviewer.publisher import build_review
-from reviewer.state import Finding, ReviewState
+from reviewer.state import Finding, PostedReview, PRInfo, PRRef, ReviewState
 
 FINDING = Finding(file="a.py", line=1, category="bug", severity="low", message="m", evidence="e", source="llm")
 
@@ -27,15 +30,74 @@ def test_answers_are_the_approval_values():
     assert ANSWERS == {"approved", "rejected"}
 
 
-def test_publish_returns_the_review_in_dry_run():
-    state = {"final_findings": [FINDING], "changed_lines": {FINDING.file: [FINDING.line]}}
+PR = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
+INFO = PRInfo(title="t", author="u", head_sha="a" * 40, base_ref="main",
+              url="https://github.com/Himanshi0665/demo-repo/pull/1", ci_status="success")
+STATE = {"pr": PR, "pr_info": INFO, "final_findings": [FINDING], "changed_lines": {FINDING.file: [FINDING.line]}}
+TOKEN = SecretStr("github_pat_TESTONLY_node_0123456789abcdefghijkl")
+ALLOWED = ["Himanshi0665/demo-repo"]
+POSTED_URL = "https://github.com/Himanshi0665/demo-repo/pull/1#pullrequestreview-7"
 
-    assert publish(state, dry_run=True) == {"review": build_review(state)}
+
+def github(status=200):
+    """A MockTransport standing in for GitHub; records every request."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(status, json={"id": 7, "html_url": POSTED_URL})
+
+    transport = httpx.MockTransport(handler)
+    transport.requests = requests
+    return transport
 
 
-def test_publish_refuses_real_publishing_until_6_4():
-    with pytest.raises(PublishError, match=r"^Real publishing comes in Sub-phase 6\.4; set PUBLISH_DRY_RUN=true\.$"):
-        publish({"final_findings": [FINDING]}, dry_run=False)
+@pytest.mark.anyio
+async def test_publish_returns_the_review_in_dry_run_and_makes_no_request():
+    transport = github()
+
+    assert await publish(STATE, True, ALLOWED, TOKEN, transport=transport) == {"review": build_review(STATE)}
+    assert transport.requests == []
+
+
+@pytest.mark.anyio
+async def test_publish_posts_the_review_for_the_reviewed_commit():
+    transport = github()
+
+    result = await publish(STATE, False, ALLOWED, TOKEN, transport=transport)
+
+    assert result == {"review": build_review(STATE), "posted": PostedReview(id=7, url=POSTED_URL)}
+    (request,) = transport.requests
+    body = json.loads(request.content)
+    assert body["commit_id"] == "a" * 40 and body["body"] == build_review(STATE).body
+    assert request.url.path == "/repos/Himanshi0665/demo-repo/pulls/1/reviews"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("allowed", [[], ["Himanshi0665/other-repo"], ["someone/demo-repo"]])
+async def test_publish_refuses_a_repo_outside_allowed_repos_before_any_request(allowed):
+    transport = github()
+
+    with pytest.raises(PublishError, match=r"^Himanshi0665/demo-repo is not in ALLOWED_REPOS: nothing was posted\.$"):
+        await publish(STATE, False, allowed, TOKEN, transport=transport)
+
+    assert transport.requests == []
+
+
+@pytest.mark.anyio
+async def test_publish_without_a_write_token_makes_no_request():
+    transport = github()
+
+    with pytest.raises(PublishError, match=r"^Missing required setting: GITHUB_WRITE_TOKEN"):
+        await publish(STATE, False, ALLOWED, None, transport=transport)
+
+    assert transport.requests == []
+
+
+@pytest.mark.anyio
+async def test_publish_passes_github_errors_on():
+    with pytest.raises(PublishError, match=r"HTTP 422"):
+        await publish(STATE, False, ALLOWED, TOKEN, transport=github(422))
 
 
 def approval_only_graph():

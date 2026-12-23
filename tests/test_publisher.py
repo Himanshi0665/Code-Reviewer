@@ -1,23 +1,30 @@
 """6.3: formatting the review (summary plus inline comments) and making untrusted text safe to post on GitHub."""
 
+import json
+import logging
 import re
 import string
 
+import httpx
 import pytest
+from pydantic import SecretStr
 
 from reviewer.publisher import (
     EVENT,
     FOOTER,
     TITLE,
     ZERO_WIDTH_SPACE,
+    PublishError,
     build_review,
     code_block,
     code_span,
     format_dry_run,
+    is_allowed,
     no_mentions,
     plain,
+    post_review,
 )
-from reviewer.state import Finding, PRInfo, ReviewComment
+from reviewer.state import Finding, PostedReview, PRInfo, PRRef, ReviewComment
 
 ZW = ZERO_WIDTH_SPACE
 B608 = Finding(file="shop/catalog.py", line=55, category="security", severity="medium",
@@ -180,3 +187,141 @@ def test_format_dry_run_shows_the_summary_then_each_comment():
 
 def test_event_is_comment():
     assert EVENT == "COMMENT"
+
+
+# --- posting (6.4), with a mocked transport: no network -------------------------------------------------------------
+
+TOKEN = SecretStr("github_pat_TESTONLY_write_0123456789abcdefghij")
+PR1 = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
+SHA = "f9a83a2" + "0" * 33
+URL = "https://github.com/Himanshi0665/demo-repo/pull/1#pullrequestreview-42"
+
+
+def recorder(*responses):
+    """A MockTransport that answers with these responses (or raises an exception) and records the requests."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        answer = responses[len(requests) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    transport = httpx.MockTransport(handler)
+    transport.requests = requests
+    return transport
+
+
+def ok():
+    return httpx.Response(200, json={"id": 42, "html_url": URL, "state": "COMMENTED"})
+
+
+def demo_review():
+    return build_review(state([B608, MISSING_TEST], {"shop/catalog.py": [55]}))
+
+
+@pytest.mark.anyio
+async def test_post_review_sends_one_comment_review_for_the_reviewed_commit():
+    transport = recorder(ok())
+    review = demo_review()
+
+    posted = await post_review(PR1, SHA, review, TOKEN, transport=transport)
+
+    assert posted == PostedReview(id=42, url=URL)
+    (request,) = transport.requests
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.github.com/repos/Himanshi0665/demo-repo/pulls/1/reviews"
+    assert request.headers["authorization"] == f"Bearer {TOKEN.get_secret_value()}"
+    assert request.headers["accept"] == "application/vnd.github+json"
+    assert request.headers["x-github-api-version"] == "2026-03-10"
+    assert json.loads(request.content) == {
+        "commit_id": SHA,
+        "body": review.body,
+        "event": "COMMENT",
+        "comments": [{"path": "shop/catalog.py", "line": 55, "side": "RIGHT", "body": review.comments[0].body}],
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status, headers, body, expected", [
+    (401, {}, {"message": "Bad credentials"},
+     "GitHub rejected GITHUB_WRITE_TOKEN (HTTP 401; expired or revoked?): Bad credentials"),
+    (403, {"retry-after": "60"}, {"message": "You have exceeded a secondary rate limit"},
+     ("GitHub refused to post the review (HTTP 403: no permission for Himanshi0665/demo-repo, or a rate limit; "
+     "GitHub asks to wait 60 s before trying again): You have exceeded a secondary rate limit.")),
+    (403, {"x-accepted-github-permissions": "pull_requests=write"},
+     {"message": "Resource not accessible by personal access token"},
+     ("GitHub refused to post the review (HTTP 403: no permission for Himanshi0665/demo-repo, or a rate limit): "
+      "Resource not accessible by personal access token. GitHub says this needs: pull_requests=write.")),
+    (429, {}, {}, ("GitHub refused to post the review (HTTP 429: no permission for Himanshi0665/demo-repo, or a "
+     "rate limit).")),
+    (404, {}, {"message": "Not Found"}, ("GitHub could not find Himanshi0665/demo-repo PR #1, or GITHUB_WRITE_TOKEN "
+     "cannot see it (HTTP 404): Not Found")),
+    (422, {}, {"message": "Unprocessable Entity", "errors": ["Line could not be resolved"]},
+     ("GitHub refused the review (HTTP 422, validation failed): Unprocessable Entity; Line could not be resolved. "
+     "Nothing was posted.")),
+    (502, {}, None, ("GitHub had an error (HTTP 502). The review may or may not have been posted: check the PR "
+     "before trying again.")),
+    (409, {}, {"message": "Conflict"}, "GitHub refused to post the review (HTTP 409): Conflict"),
+])
+async def test_post_review_errors_are_one_clear_line(status, headers, body, expected):
+    response = httpx.Response(status, headers=headers, json=body) if body is not None else \
+        httpx.Response(status, text="<html>bad gateway</html>")
+    transport = recorder(response)
+
+    with pytest.raises(PublishError) as raised:
+        await post_review(PR1, SHA, demo_review(), TOKEN, transport=transport)
+
+    assert str(raised.value) == expected
+    assert len(transport.requests) == 1  # never retried
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("slow"), httpx.ConnectError("no route")])
+async def test_post_review_timeout_is_not_retried_and_says_check_the_pr(error):
+    transport = recorder(error, ok())
+
+    with pytest.raises(PublishError, match=r"may or may not have been posted: check the PR"):
+        await post_review(PR1, SHA, demo_review(), TOKEN, transport=transport)
+
+    assert len(transport.requests) == 1  # a retry could post the review twice
+
+
+@pytest.mark.anyio
+async def test_post_review_long_github_detail_is_cut():
+    transport = recorder(httpx.Response(422, json={"message": "x" * 1000}))
+
+    with pytest.raises(PublishError) as raised:
+        await post_review(PR1, SHA, demo_review(), TOKEN, transport=transport)
+
+    assert "x" * 300 in str(raised.value) and "x" * 301 not in str(raised.value)
+
+
+@pytest.mark.anyio
+async def test_post_review_odd_200_reply_is_an_error():
+    transport = recorder(httpx.Response(200, json={"unexpected": True}))
+
+    with pytest.raises(PublishError, match=r"^GitHub answered 200 but the reply was not a review; check the PR\.$"):
+        await post_review(PR1, SHA, demo_review(), TOKEN, transport=transport)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [401, 403, 404, 422, 500])
+async def test_post_review_never_puts_the_token_in_errors_or_logs(status, caplog):
+    caplog.set_level(logging.DEBUG)
+    echo = {"message": f"echo {TOKEN.get_secret_value()}"}  # even if GitHub echoed it, we must not show it raw
+    transport = recorder(httpx.Response(status, json=echo))
+
+    with pytest.raises(PublishError) as raised:
+        await post_review(PR1, SHA, demo_review(), TOKEN, transport=transport)
+
+    assert TOKEN.get_secret_value() not in caplog.text
+    assert TOKEN.get_secret_value() not in str(raised.value) and "echo [REDACTED]" in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+def test_is_allowed_ignores_case():
+    assert is_allowed(["himanshi0665/DEMO-REPO"], PR1)
+    assert not is_allowed(["Himanshi0665/other"], PR1)
+    assert not is_allowed([], PR1)

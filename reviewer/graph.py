@@ -19,7 +19,7 @@ what each one needs from the context.
 import logging
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 from mcp import Client
+from pydantic import SecretStr
 
 from reviewer.config import Settings
 from reviewer.llm import LLM
@@ -59,6 +60,8 @@ class ReviewContext:
     llm: LLM  # created by the CLI, which prints its counters afterwards (5.6)
     max_rounds: int  # MAX_AGENT_ROUNDS (D8)
     dry_run: bool  # PUBLISH_DRY_RUN
+    allowed_repos: list[str] = field(default_factory=list)  # ALLOWED_REPOS, checked again before posting (6.4)
+    write_token: SecretStr | None = field(default=None, repr=False)  # GITHUB_WRITE_TOKEN, used only to post
 
 
 async def _fetch_pr(state: ReviewState, runtime: Runtime[ReviewContext]) -> dict[str, Any]:
@@ -81,8 +84,9 @@ async def _validate(state: ReviewState, runtime: Runtime[ReviewContext]) -> dict
     return await validate(state, runtime.context.analysis, runtime.context.llm)
 
 
-def _publish(state: ReviewState, runtime: Runtime[ReviewContext]) -> dict[str, Any]:
-    return publish(state, runtime.context.dry_run)
+async def _publish(state: ReviewState, runtime: Runtime[ReviewContext]) -> dict[str, Any]:
+    context = runtime.context
+    return await publish(state, context.dry_run, context.allowed_repos, context.write_token)
 
 
 def _after_validate(state: ReviewState) -> str:
@@ -145,7 +149,8 @@ async def run_review(settings: Settings, pr: PRRef, llm: LLM, ask: Ask) -> Revie
     workspace.mkdir(parents=True, exist_ok=True)
     async with open_servers(settings, workspace) as servers:
         context = ReviewContext(github=servers.github, analysis=servers.analysis, workspace_dir=workspace,
-                                llm=llm, max_rounds=settings.max_agent_rounds, dry_run=settings.publish_dry_run)
+                                llm=llm, max_rounds=settings.max_agent_rounds, dry_run=settings.publish_dry_run,
+                                allowed_repos=list(settings.allowed_repos), write_token=settings.github_write_token)
         graph = build_graph(checkpointer=new_checkpointer())
         config = {"configurable": {"thread_id": uuid.uuid4().hex}}
         result = await graph.ainvoke({"pr": pr}, config, context=context)

@@ -1,4 +1,4 @@
-"""Formats the approved findings as one GitHub PR review (6.3): a summary plus inline comments. No network here.
+"""Formats the approved findings as one GitHub PR review (6.3) and posts it (6.4).
 
 What you see is what gets posted: the review is built only from final_findings (the findings shown at the approval
 prompt, after any edits) and changed_lines. Nothing is re-run.
@@ -16,13 +16,32 @@ edit prompt, and evidence and file paths come from the PR. Before they go into m
 - every "@" gets a zero-width space after it, so "@name" is no longer a mention and nobody is notified.
 GitHub's docs do not say whether the zero-width space stops a mention, or whether escaping stops bare-URL autolinks:
 6.4 checks both in the rendered HTML of a posted review.
+
+Posting (6.4): post_review() sends exactly one POST /repos/{owner}/{repo}/pulls/{n}/reviews (GitHub REST docs,
+checked 2026-12-23): event COMMENT, commit_id = the head SHA that was reviewed (so the line numbers are the ones
+you saw), inline comments with line + side RIGHT ("position" is closing down). It is never retried: after a
+timeout GitHub may have posted it already, and a retry could post twice. A 422 (e.g. a line not in the diff) is
+reported, not worked around, because moving comments would change what was approved. Every failure is one
+PublishError line without the token.
 """
 
 import re
 import string
-from typing import get_args
+from typing import Any, get_args
 
-from reviewer.state import Finding, Review, ReviewComment, ReviewState, Severity
+import httpx
+from pydantic import SecretStr
+
+from reviewer.logging_setup import redact
+from reviewer.state import (
+    Finding,
+    PostedReview,
+    PRRef,
+    Review,
+    ReviewComment,
+    ReviewState,
+    Severity,
+)
 from reviewer.text import safe
 
 ZERO_WIDTH_SPACE = "\u200b"
@@ -113,3 +132,92 @@ def format_dry_run(review: Review) -> str:
         out += [f"--- Inline comment on {comment.path} line {comment.line} (side RIGHT) ---", comment.body]
     out.append("--- End of review ---")
     return "\n".join(out)
+
+
+# --- posting (6.4) --------------------------------------------------------------------------------------------------
+
+API_URL = "https://api.github.com"
+API_VERSION = "2026-03-10"  # the current REST API version in GitHub's docs (your answer 3)
+TIMEOUT_SECONDS = 30.0
+MAX_DETAIL_CHARS = 300  # GitHub's error text in our message is cut to this
+
+
+class PublishError(Exception):
+    """Publishing failed or is not allowed (one clear line for the CLI; never contains the token)."""
+
+
+def is_allowed(allowed_repos: list[str], pr: PRRef) -> bool:
+    """ALLOWED_REPOS check (GitHub names ignore case). The CLI checks it first; publish checks it again (6.4)."""
+    return pr.full_name.lower() in {repo.lower() for repo in allowed_repos}
+
+
+def review_payload(review: Review, head_sha: str) -> dict[str, Any]:
+    return {
+        "commit_id": head_sha,
+        "body": review.body,
+        "event": EVENT,
+        "comments": [{"path": c.path, "line": c.line, "side": "RIGHT", "body": c.body} for c in review.comments],
+    }
+
+
+def _detail(response: httpx.Response) -> str:
+    """GitHub's message and errors from an error reply, short (the CLI escapes it with safe())."""
+    try:
+        data = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    parts = [str(data["message"])] if data.get("message") else []
+    for error in data.get("errors") or []:
+        parts.append(str(error.get("message") or error) if isinstance(error, dict) else str(error))
+    text = redact("; ".join(parts))  # a credential echoed back by GitHub is never shown
+    return f": {text[:MAX_DETAIL_CHARS]}" if text else ""
+
+
+def _error_for(response: httpx.Response, pr: PRRef) -> PublishError:
+    status, detail = response.status_code, _detail(response)
+    if status == 401:
+        return PublishError(f"GitHub rejected GITHUB_WRITE_TOKEN (HTTP 401; expired or revoked?){detail}")
+    if status in (403, 429):
+        wait = response.headers.get("retry-after")
+        later = f"; GitHub asks to wait {wait} s before trying again" if wait else ""
+        # Sent for fine-grained tokens: the permissions this endpoint needs, e.g. "pull_requests=write".
+        needed = response.headers.get("x-accepted-github-permissions")
+        needs = f" GitHub says this needs: {needed[:MAX_DETAIL_CHARS]}." if needed else ""
+        return PublishError(f"GitHub refused to post the review (HTTP {status}: no permission for {pr.full_name}, "
+                            f"or a rate limit{later}){detail}.{needs}")
+    if status == 404:
+        return PublishError(f"GitHub could not find {pr.full_name} PR #{pr.number}, or GITHUB_WRITE_TOKEN cannot "
+                            f"see it (HTTP 404){detail}")
+    if status == 422:
+        return PublishError(f"GitHub refused the review (HTTP 422, validation failed){detail}. Nothing was posted.")
+    if status >= 500:
+        return PublishError(f"GitHub had an error (HTTP {status}){detail}. The review may or may not have been "
+                            "posted: check the PR before trying again.")
+    return PublishError(f"GitHub refused to post the review (HTTP {status}){detail}")
+
+
+async def post_review(pr: PRRef, head_sha: str, review: Review, token: SecretStr,
+                      transport: httpx.AsyncBaseTransport | None = None) -> PostedReview:
+    """Post the review: exactly one request, never retried. Raises PublishError."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token.get_secret_value()}",
+        "X-GitHub-Api-Version": API_VERSION,
+    }
+    path = f"/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/reviews"
+    async with httpx.AsyncClient(base_url=API_URL, headers=headers, timeout=TIMEOUT_SECONDS,
+                                 transport=transport) as client:
+        try:
+            response = await client.post(path, json=review_payload(review, head_sha))
+        except httpx.HTTPError as exc:  # timeout or network error: the request may have reached GitHub
+            raise PublishError(f"Could not reach GitHub ({type(exc).__name__}). The review may or may not have "
+                               "been posted: check the PR before trying again.") from None
+    if response.status_code != 200:  # the docs list 200 for this endpoint
+        raise _error_for(response, pr)
+    try:
+        data = response.json()
+        return PostedReview(id=data["id"], url=data["html_url"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PublishError("GitHub answered 200 but the reply was not a review; check the PR.") from exc

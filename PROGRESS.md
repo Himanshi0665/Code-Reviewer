@@ -17,14 +17,31 @@
 - **Done:** Sub-phase 6.1 (approval node), started while 5.6's Gemini runs wait (your decision).
 - **Done:** Sub-phase 6.2 (edit option).
 - **Done:** Sub-phase 6.3 (publisher, dry run).
-- **Next:** Sub-phase 6.4 (publisher, real).
+- **Done:** Sub-phase 6.4 (publisher, real): the review appears on demo PR #1.
+- **Next:** Sub-phase 6.5 (safety tests), then the Phase 6 interview questions.
 
 ## Open questions
-- **6.4 MUST check in the rendered HTML (6.3, your answer 1):** GitHub's docs do not say that a zero-width space
-  after `@` stops a mention, or that backslash-escaping stops bare-URL autolinks (`https\:\/\/...`,
-  `www\.`). After posting to demo PR #1, fetch the review and its comments with the HTML media type and check:
-  no user-mention link, no clickable link from a message, no image. If either fails, change the neutralizing
-  before any other post.
+- **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
+  do not say that a zero-width space after `@` stops a mention, or that backslash-escaping stops bare-URL
+  autolinks. Checked on two real reviews by fetching `body_html` (media type
+  `application/vnd.github-commitcomment.full+json`, read token): **0 user-mention links, 0 `<a href>`, 0 `<img>`**
+  in both summaries and both inline comments. Post B's message `@Himanshi0665 [link](https://example.com)
+  https://example.com www.example.com ![img](https://example.com/x.png) <img src=x>` rendered as plain text:
+  `@​Himanshi0665` (zero-width space kept, no mention), the markdown link and image as literal text, **no
+  autolink for the bare URL or `www.`**, and `<img src=x>` as `&lt;img src=x&gt;`. Escaped punctuation shows
+  without backslashes (e.g. `hardcoded_sql_expressions:`). **6.5 should keep the offline tests for this.**
+- **LESSON (your note, 6.4): the 3.1 token check only proved read access.** Any token can read a public repo, so
+  reading demo-repo with `GITHUB_WRITE_TOKEN` could not catch a write token with **no repository access and no
+  permissions**, which is what it had. The first live post got HTTP 403. You fixed the token (only
+  `Himanshi0665/demo-repo`; Metadata read, Pull requests read and write; same token value). A write permission is
+  only proved by a write (or by GitHub's `X-Accepted-GitHub-Permissions` header on a refusal, which our 403
+  message now shows).
+- **RULE (your note, 6.4): break-checks must never affect a live run.** Root cause of a wrong error message in the
+  first live post: the last break-check on `publisher.py` swapped `!= 200` for `>= 500` (same length), and the
+  restore happened within the same second, so Python kept the mutated `.pyc` (it checks the source's size and
+  whole-second mtime). The live run used the mutated status check, and GitHub's 403 showed as "answered 200". The
+  source and tests were correct. **Now: `__pycache__` is deleted before and after every break-check, and again
+  before any live run.**
 - **ANSWERED in 6.3: LLM-written text is made safe to post (your note, 6.2; see Decisions 6.3).** Messages written by the LLM (influenced by
   untrusted PR content, D14), and messages typed at the edit prompt, become real GitHub comments. The publisher
   must **neutralize @mentions** (so no one gets pinged, e.g. insert a zero-width joiner or wrap them in code) and
@@ -783,6 +800,34 @@
   - **`safe()` moved to `reviewer/text.py`** (your answer 3), no behaviour change; `cli.py` imports it, and
     the publisher uses it without importing the CLI.
 
+- **6.4, publisher real (plan approved; your answers 1-4):**
+  - **`post_review()` in `reviewer/publisher.py`:** exactly one `POST /repos/{owner}/{repo}/pulls/{n}/reviews`
+    with httpx (injectable transport for tests). Body: `commit_id` = the reviewed head SHA (line numbers match
+    what you saw even if the PR moves on), `body`, `event: COMMENT`, `comments[]` with `path`, `line`,
+    `side: RIGHT` ("position is closing down"). Headers: `Authorization: Bearer`, `Accept:
+    application/vnd.github+json`, `X-GitHub-Api-Version: 2026-03-10` (your answer 3).
+  - **Never retried, no 422 fallback (your answer 2):** after a timeout GitHub may already have posted, so a retry
+    could post twice; moving comments after a 422 would change what was approved.
+  - **Errors (`PublishError`, one line):** 401 token rejected; 403/429 no permission or rate limit, with
+    `retry-after` and GitHub's `X-Accepted-GitHub-Permissions` if sent (added after the live 403, approved); 404
+    not found or not visible to the token; 422 validation failed, nothing posted; 5xx, timeout, network error
+    "may or may not have been posted: check the PR"; a 200 that is not a review. GitHub's `message`/`errors` are
+    included, cut to 300 chars, and passed through `redact()` (a token echoed back would show as `[REDACTED]`);
+    the CLI escapes them with `safe()`.
+  - **The publish node (async):** builds the review; dry run -> returns it, no request; real -> checks
+    `ALLOWED_REPOS` again (on top of the CLI's check) and needs `GITHUB_WRITE_TOKEN`, both before any request;
+    returns `posted: PostedReview(id, url)` (new model, in `CHECKPOINT_TYPES`). `PublishError` moved to
+    `publisher.py` (still importable from `reviewer.nodes.approval`).
+  - **Context:** `ReviewContext` gains `allowed_repos` and `write_token` (`SecretStr`, `repr=False`).
+  - **CLI:** with `PUBLISH_DRY_RUN=false`, `GITHUB_WRITE_TOKEN` is required before any server starts; the prompt
+    is `Post this review to GitHub? [y/n/e]` (your answer 4); after posting: `Published: <link>`. `.env` keeps
+    `PUBLISH_DRY_RUN=true`; the live posts set `PUBLISH_DRY_RUN=false` for one command only.
+  - **Seen live:** "List comments for a pull request review" returns the legacy comment shape (`position`, no
+    `line`/`side`); "Get a review comment" (`/pulls/comments/{id}`) has `line` and `side`.
+  - **Cleanup endpoints (docs checked):** a review comment can be deleted (`DELETE /pulls/comments/{id}`, 204); a
+    submitted review cannot ("Submitted reviews cannot be deleted"), only its body edited (`PUT
+    /pulls/{n}/reviews/{id}`, 200).
+
 ## Known limitations
 - **The judge is the same model that made the findings (your note, 5.5): self-agreement bias.** It may accept
   its own model's mistakes too easily (and, as on PR #2, it can also be stricter than the finder). Phase 7 can
@@ -848,6 +893,37 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 6.4: Publisher, real (done)
+What works now:
+- With `PUBLISH_DRY_RUN=false`, an approved review is posted to GitHub as one `COMMENT` review (design under
+  Decisions 6.4).
+- **Done when: the review appears on demo PR #1** (Groq from the cache, 0 LLM calls, `y`):
+  **https://github.com/Himanshi0665/demo-repo/pull/1#pullrequestreview-6476470904**. HTTP 200, state COMMENTED,
+  commit `f9a83a2`; the inline comment on `shop/catalog.py` **line 55, side RIGHT** (checked with "Get a review
+  comment"). Rendered: the summary heading, counts and footer, the B608 message without backslashes, the evidence
+  as a highlighted Python block. HTML check: PASS.
+- **First attempt: HTTP 403**, nothing posted: the write token had no repository access and no permissions (see
+  Open questions, LESSON). The error message was wrong because of a stale `.pyc` from a break-check (see RULE).
+- **Safety test, Post B on demo PR #3 (your answer 1: keep PR #1 clean):** `e`, message of [1] replaced with
+  the test text, `y` -> https://github.com/Himanshi0665/demo-repo/pull/3#pullrequestreview-6476528570. HTML
+  check: PASS (results under Open questions). **Cleaned up:** inline comment 5030395650 deleted (204); the review
+  body edited to "Test post: checking comment safety (verified)." (200); a read-only check showed that body and
+  no comments.
+- **Mocked HTTP tests pass (958 passed, up from 929; ruff and bandit clean).** `test_publisher.py` +19: the exact
+  request (URL, method, headers, payload with `commit_id`), each error status (401, 403 with retry-after, 403
+  with the permissions header, 429, 404, 422, 502, 409), timeout and connect errors make one request only, long
+  detail cut, an odd 200, the token never in errors or logs (also when echoed), `is_allowed`. `test_approval.py`
+  +5: dry run makes no request, real posts for the reviewed commit, a repo outside `ALLOWED_REPOS` (3 cases) and
+  a missing token make no request, GitHub errors passed on. `test_graph.py` +2: `ALLOWED_REPOS` and the token
+  reach publish, the context's repr hides the token. `test_cli.py` +3: the write token is required before
+  anything starts, the real-mode prompt and `Published:` line, `n` posts nothing; the PublishError test now uses
+  a 422 message with an escape. `test_state.py`: strict-mode checkpoint for `PostedReview`.
+- **Break-checks** (each made tests fail, then restored, `__pycache__` cleared): retry after a timeout; no
+  allow-list check at publish; no `commit_id`; side LEFT; event APPROVE; GitHub detail not redacted; no early
+  write-token check; a dry run that posts; the wrong API version; the real-mode prompt not used; the token in the
+  context's repr; a 4xx treated as success; the permissions header left out.
+- Scratchpad scripts (not committed): `html_check.py` (read-only `body_html` check), `cleanup_post_b.py`.
 
 ## Sub-phase 6.3: Publisher, dry run (done)
 What works now:
@@ -2062,6 +2138,6 @@ have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipp
 - By Phase 7 at the latest (deferred from 5.6): the Gemini full-review runs, `LLM_PROVIDER=gemini python -m reviewer
   review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; answer
   `n` at the approval prompt; stop on repeated 503s or when the quota runs out.
-- Sub-phase 6.4: publisher (real): post one review via the GitHub REST API with `GITHUB_WRITE_TOKEN` (event
-  `COMMENT`, `line` + `side: RIGHT`), handle API errors, mocked HTTP tests; check the rendered HTML for mentions and
-  links (6.4 MUST under Open questions).
+- Sub-phase 6.5: safety tests: no publish without `y`; no publish to repos outside `ALLOWED_REPOS`; dry run never
+  calls the API; "what you see is what gets posted"; the @mention/link/markdown neutralizing. Then the Phase 6
+  interview questions.

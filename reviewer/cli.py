@@ -17,6 +17,9 @@ End of input counts as "no", the safe answer. The time spent at the prompt is no
 
 Dry run (6.3): after "Approved", the review is printed exactly as it would be posted (summary, then each inline
 comment), through safe(), so the zero-width spaces that stop @mentions show as \\u200b.
+
+Real publishing (6.4, PUBLISH_DRY_RUN=false): GITHUB_WRITE_TOKEN is required before any server starts, the prompt
+says "Post this review to GitHub? [y/n/e]", and after posting the CLI prints "Published: <link>".
 """
 
 import argparse
@@ -38,7 +41,7 @@ from reviewer.nodes.approval import PublishError
 from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError
 from reviewer.nodes.static_scan import StaticScanError
-from reviewer.publisher import format_dry_run
+from reviewer.publisher import format_dry_run, is_allowed
 from reviewer.state import Approval, Finding, PRRef, ReviewState
 from reviewer.text import safe
 
@@ -51,7 +54,8 @@ SEVERITIES = ("high", "medium", "low")
 
 NO_PYTHON_FILES = "No Python files changed in this PR; nothing to review (only .py files are reviewed, D13)."
 INTERRUPTED = "Interrupted: review stopped."
-PROMPT = "Publish this review? [y/n/e] "
+PROMPT = "Publish this review? [y/n/e] "  # dry run
+REAL_PROMPT = "Post this review to GitHub? [y/n/e] "  # PUBLISH_DRY_RUN=false (6.4)
 YES, NO, EDIT = frozenset({"y", "yes"}), frozenset({"n", "no"}), frozenset({"e", "edit"})
 REMOVE_PROMPT = "Remove findings (numbers, e.g. 2 3; Enter for none): "
 EDIT_PROMPT = "Edit a message: finding number (Enter when done): "
@@ -77,8 +81,7 @@ def parse_pr(repo: str, number: int) -> PRRef:
 
 
 def check_allowed(settings: Settings, pr: PRRef) -> None:
-    allowed = {repo.lower() for repo in settings.allowed_repos}  # GitHub names ignore case
-    if pr.full_name.lower() not in allowed:
+    if not is_allowed(settings.allowed_repos, pr):
         raise NotAllowedError(f"{pr.full_name} is not in ALLOWED_REPOS. Only repos listed there are reviewed: "
                               "add it to .env if it is your own or a public repo (D18).")
 
@@ -168,15 +171,15 @@ def edit_dialog(findings: list[Finding], read: Callable[[str], str]) -> dict[str
     return {"remove": sorted(removed), "messages": [[i, text] for i, text in sorted(messages.items())]}
 
 
-def ask_approval(state: ReviewState, debug: bool = False,
-                 read: Callable[[str], str] | None = None) -> Approval | dict[str, Any]:
+def ask_approval(state: ReviewState, debug: bool = False, read: Callable[[str], str] | None = None,
+                 prompt: str = PROMPT) -> Approval | dict[str, Any]:
     """Print the report (escaped like every report, D14) and ask until the answer is yes, no or an edit."""
     read = read or input
     print(format_report(state, debug=debug))
     print()
     try:
         while True:
-            answer = read(PROMPT).strip().lower()
+            answer = read(prompt).strip().lower()
             if answer in YES:
                 return "approved"
             if answer in NO:
@@ -200,6 +203,8 @@ def outcome(state: ReviewState) -> str | None:
         return None
     if not state["final_findings"]:
         return NOTHING_TO_PUBLISH
+    if "posted" in state:
+        return f"Published: {safe(state['posted'].url)}"
     return APPROVED_DRY_RUN if state.get("approval") == "approved" else REJECTED
 
 
@@ -229,17 +234,21 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging("INFO")
     started = monotonic()
     waited = []  # seconds spent at the prompt; not part of the review time
+    prompt = [PROMPT]  # REAL_PROMPT when PUBLISH_DRY_RUN=false (set once the settings are loaded)
 
     def ask(state: ReviewState) -> Approval | dict[str, Any]:
         asked_at = monotonic()
         try:
-            return ask_approval(state, debug=args.debug)
+            return ask_approval(state, debug=args.debug, prompt=prompt[0])
         finally:
             waited.append(monotonic() - asked_at)
 
     try:
         settings = load_settings()
         check_allowed(settings, pr)  # before any server starts
+        if not settings.publish_dry_run:  # real publishing: the write token must be there before the review runs
+            settings.require("GITHUB_WRITE_TOKEN")
+            prompt[0] = REAL_PROMPT
         llm = create_llm(settings)  # a missing API key is reported before any server starts
         state = asyncio.run(run_review(settings, pr, llm, ask))
     except (NotAllowedError, *KNOWN_ERRORS) as exc:
@@ -253,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     line = outcome(state)
     if line:
         print(line if waited else f"\n{line}")
-    if "review" in state:  # approved in a dry run: show exactly what would be posted (6.3)
+    if "review" in state and "posted" not in state:  # approved in a dry run: show what would be posted (6.3)
         print()
         print(safe(format_dry_run(state["review"]), keep_newlines=True))
     print()

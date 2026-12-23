@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from langgraph.types import Command
 from mcp import Client
+from pydantic import SecretStr
 
 from analysis_server import server
 from reviewer import graph as graph_module
@@ -87,8 +88,9 @@ def fake_nodes(monkeypatch):
         calls.append(("validate", (analysis, llm), dict(state)))
         return {"final_findings": list(calls_findings), "dropped_findings": []}
 
-    def publish(state, dry_run):
+    async def publish(state, dry_run, allowed_repos, write_token):
         calls.append(("publish", dry_run, dict(state)))
+        calls.publish_args = (allowed_repos, write_token)
         return {}
 
     calls_findings = []  # what the fake validate returns; a test may fill it
@@ -325,6 +327,27 @@ async def test_publish_dry_run_setting_reaches_the_node(fake_nodes, fake_servers
     await run_review(load_settings(env_file=None), PR1, LLM, lambda state: "approved")
 
     assert [dry_run for name, dry_run, _ in fake_nodes if name == "publish"] == [False]
+
+
+@pytest.mark.anyio
+async def test_allowed_repos_and_write_token_reach_publish(fake_nodes, fake_servers, monkeypatch):
+    """6.4: publish checks ALLOWED_REPOS again and posts with GITHUB_WRITE_TOKEN, both from the settings."""
+    monkeypatch.setenv("ALLOWED_REPOS", "Himanshi0665/demo-repo,a/b")
+    monkeypatch.setenv("GITHUB_WRITE_TOKEN", "github_pat_TESTONLY_graph_0123456789abcdefghij")
+    fake_nodes.findings.append(F1)
+
+    await run_review(load_settings(env_file=None), PR1, LLM, lambda state: "approved")
+
+    allowed, token = fake_nodes.publish_args
+    assert allowed == ["Himanshi0665/demo-repo", "a/b"]
+    assert token.get_secret_value() == "github_pat_TESTONLY_graph_0123456789abcdefghij"
+
+
+def test_context_repr_hides_the_write_token():
+    context = ReviewContext(github=None, analysis=None, workspace_dir=Path("/w"), llm=None, max_rounds=1,
+                            dry_run=False, write_token=SecretStr("github_pat_TESTONLY_repr_0123456789abcdefghij"))
+
+    assert "github_pat_" not in repr(context)
 
 
 @pytest.mark.anyio
