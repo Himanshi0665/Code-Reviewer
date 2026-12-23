@@ -37,6 +37,8 @@
   following the README, pip-audit clean. **The repo is public (2026-12-23).** Part C checks passed (clone, README,
   license, PR #1 link, and secret scanning "No secrets found", checked by you). You enabled secret scanning and
   push protection.
+- **Done:** Sub-phase 8.4 (example interactions): `docs/examples.md`, real outputs (4 Claude Code questions on the
+  Code Analysis server, a full PR #7 review from the cache, the `ALLOWED_REPOS` refusal), checked by a test.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1010,6 +1012,36 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 8.4: Example interactions (done)
+- **`docs/examples.md`** (new), real outputs from 2026-12-23, copied into a template by a script (in the
+  scratchpad, not committed), not by hand:
+  1. **Claude Code with the Code Analysis server:** the 4 example questions of `docs/analysis_server.md`, all run
+     fresh (your answer 3) with the bundled Claude Code 2.1.353:
+     `claude -p "<question> Use only the code-analysis tools." --output-format stream-json --verbose
+     --allowedTools "mcp__code-analysis__*"` (tools allowed for that command only; `.claude/settings.json`
+     untouched). Shown: each server tool call with its arguments and the exact result Claude Code received, then the
+     answer verbatim. 8 server calls in all (Q1 3, Q2 2, Q3 2, Q4 1, the path refusal), 0 permission denials, 10-22 s
+     each. Claude Code's own `ToolSearch` (loading the tool schemas) is left out, and the page says so.
+  2. **A full reviewer run on demo PR #7** (your answer 1): `echo n | uv run python -m reviewer review
+     Himanshi0665/demo-repo 7 --debug`, dry run. **0 Groq requests: all 4 LLM replies came from the cache** written by
+     the 7.2 eval run (97 cache files before and after). stdout verbatim (1 high `bug` finding from the LLM, 1
+     `missing_test` dropped by the judge). **stderr filtered by one stated rule (your answer 2):** the 6 lines
+     starting with `time=` (GitHub's server) removed, the other 10 verbatim; no code change.
+  3. **The `ALLOWED_REPOS` refusal** (your addition): `review psf/requests 6963`: exit 1, empty stdout, one stderr
+     line; no LLM call (cache unchanged), no GitHub server started (no `time=` lines), nothing cloned.
+- **Local paths (your rule):** none in any output used. `C:\Users\...` appeared only in the raw transcripts'
+  `system/init` metadata (`memory_paths`, `scratchpad_path`), which is not in the page; the timezone offset was only
+  in the dropped `time=` lines. Token-pattern scan of the page: 0.
+- **`tests/test_examples_md.py`** (new, 4 tests): re-runs all 8 recorded tool calls through the in-memory MCP client
+  on `tests/fixtures` and checks each result is exactly the one shown (compact JSON, or the error text); checks the
+  PR #7 findings (file, line, category, source, severity, message, evidence), the dropped line, the head SHA and the
+  rounds against `evals/results/groq-20261223T103706Z.json`, and that no `time=` line is left; checks the refusal
+  line is the CLI's own message. **Break-checks: 10 of 10 caught** (a result value, a call argument, the error text,
+  the message, the severity, the dropped line number, the rounds, an unfiltered `time=` line, the refusal text, the
+  head SHA), with copy-based restore (byte-identical afterwards) and `__pycache__` cleared before and after each.
+- **Link lines (your answer 4):** README Usage and `docs/analysis_server.md`'s Example questions.
+- Tests: 1084 passed; ruff clean.
 
 ## Sub-phase 8.3: Fresh setup test (done)
 **Part A: secret scan of the whole git history (your addition 1), before you decide to make the repo public.**

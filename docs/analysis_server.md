@@ -127,6 +127,7 @@ larger for the list tools (at most 45,634 measured) and up to 3x for `get_change
 ## Example questions
 
 Ask these in a Claude Code chat opened in this repository. All refer to `sample_project` in the workspace.
+Real outputs of all four (2026-12-23): [examples.md](examples.md).
 
 1. *"In repo_dir sample_project, run a security scan and lint on db.py and client.py, and tell me whether
    find_user has tests."* (Real run below.)

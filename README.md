@@ -191,6 +191,8 @@ $env:PUBLISH_DRY_RUN="false"; uv run python -m reviewer review owner/repo 7; Rem
 - Lines on stderr that start with `time=... level=INFO` are the GitHub MCP server's own log messages. They are
   harmless; the review itself is printed on stdout.
 - The Code Analysis server also works on its own from Claude Code: [docs/analysis_server.md](docs/analysis_server.md).
+- Real example runs (Claude Code with the Code Analysis server, a full review of demo PR #7, a refused repository):
+  [docs/examples.md](docs/examples.md).
 - The evaluation: `uv run python -m evals.run_eval` (runs the graph on every labeled PR, never publishes),
   `uv run python -m evals.metrics <results file>` and `uv run python -m evals.compare <file> <file>`.
 
