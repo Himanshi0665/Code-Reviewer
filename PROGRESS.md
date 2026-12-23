@@ -15,14 +15,21 @@
   (Groq verified); Gemini pacing added. Gemini's quota is used up until midnight Pacific time (about 1:30 PM IST);
   the runs are done after that (see Open questions).
 - **Done:** Sub-phase 6.1 (approval node), started while 5.6's Gemini runs wait (your decision).
-- **Next:** finish 5.6 (Gemini runs), then Sub-phase 6.2 (edit option).
+- **Done:** Sub-phase 6.2 (edit option).
+- **Next:** finish 5.6 (Gemini runs), then Sub-phase 6.3 (publisher, dry run).
 
 ## Open questions
+- **6.3 MUST make LLM-written text safe to post (your note, 6.2).** Messages written by the LLM (influenced by
+  untrusted PR content, D14), and messages typed at the edit prompt, become real GitHub comments. The publisher
+  must **neutralize @mentions** (so no one gets pinged, e.g. insert a zero-width joiner or wrap them in code) and
+  **consider links and markdown** (e.g. images that load remote URLs, links that hide their target, HTML, headings
+  or tables that break the layout) before posting. Evidence lines go in code blocks. **6.5 should test it.**
 - **RULE for 6.3-6.5: "What you see is what gets posted" (your rule, 6.1).** The findings shown at the approval
   prompt are exactly the ones published, with nothing re-run or changed in between (6.2's edits are the only
   change, and they are shown again before the next question). **6.5 must test it.** Today: `ask` gets the paused
   state from the checkpoint, and publish reads the same `final_findings` from it after the resume (a 6.1 test
-  checks they are equal).
+  checks they are equal). Since 6.2 an edit is applied by the graph, and the next question shows the edited
+  findings (tests check that publish gets exactly the findings shown last).
 - **ANSWERED in 5.5: the judge rejected PR #2's planted bug** (`shop/orders.py:68`), reason *"Speculative about
   required behavior; code alone doesn't prove missing error handling is a bug."* Root cause: the judge prompt did
   not define the categories, so it judged "is missing error handling a bug?" by its own standard (and its +-5
@@ -708,6 +715,25 @@
     the prompt -> "Interrupted: review stopped.", exit 130, servers closed by the `async with`.
   - Found: `Command(resume=None)` fails inside langgraph 1.3.2 (`UnboundLocalError`); our CLI never sends it.
 
+- **6.2, edit option (plan approved as written):**
+  - **Edits are applied in the graph:** with `e`, the CLI resumes with a JSON-only edit, `{"remove": [i, ...],
+    "messages": [[i, "text"], ...]}` (0-based positions in `final_findings`). `human_approval` checks it
+    (`apply_edits`, `BadEdit` a `ValueError`: position out of range, a finding both removed and edited, a blank
+    message, any other key or shape) and returns the edited `final_findings` with `approval: None`. **An edit can
+    only remove findings or replace a message**; file, line, evidence, category, severity, source and rule stay
+    (a new message is checked by rebuilding the `Finding`).
+  - **Ask again by a conditional edge back to `human_approval`** (LangGraph's advice: no loop around `interrupt()`
+    in one node). Checked by experiment: 40 resumes in a row work (the step limit counts per call, and each resume
+    is a new call). All findings removed -> END ("Nothing to publish.").
+  - **`final_findings` now has two writers** (validate, then human_approval with an edited copy); the `state.py`
+    comment says so. They run one after the other, so plain replacement is right.
+  - **CLI:** findings are numbered `[n]` in display order (severity, file, line), across the severity groups;
+    `display_order()` maps the shown numbers to positions. `Publish this review? [y/n/e]` (`e`/`edit` any case).
+    Dialog: "Remove findings (numbers, e.g. 2 3; Enter for none):", then "Edit a message: finding number (Enter when
+    done):" and "New message for [n]:" until Enter. Wrong input asks that step again; a number being removed cannot
+    be edited; an empty new message keeps the old one; no changes -> "No changes." and the same question. End of
+    input anywhere -> no; Ctrl+C -> as in 6.1. Everything printed still goes through `safe()` (D14).
+
 ## Known limitations
 - **The judge is the same model that made the findings (your note, 5.5): self-agreement bias.** It may accept
   its own model's mistakes too easily (and, as on PR #2, it can also be stricter than the finder). Phase 7 can
@@ -773,6 +799,27 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 6.2: Edit option (done)
+What works now:
+- `e` at the approval prompt: remove findings by number, edit messages, see the updated report, asked again (design
+  under Decisions 6.2).
+- **Done when: the edited findings are the ones passed to publish.** `test_edited_findings_are_the_ones_passed_to_
+  publish`: remove one finding and edit one message -> the second question shows exactly the edited list, and
+  publish gets that list. Plus an end-to-end test with the real prompt and typed answers (numbers in display order
+  reach publish as the right findings).
+- **Live, Groq from the cache (0 LLM calls), demo PR #1:** `e`, no removal, edit `[1]`'s message, then `y` -> the
+  report shown again with the new message, then "Approved. Dry run (PUBLISH_DRY_RUN=true): nothing was posted.";
+  `e`, remove `[1]` -> "Nothing to publish."
+- **Tests (870 passed, up from 840; ruff and bandit clean):** `test_approval.py` +16 (remove, replace a message with nothing
+  else changed, both, an empty edit, 11 bad edits, the node returns the edited findings), `test_graph.py` +5 (the
+  Done-when test, edit then reject, remove all, 30 edits in a row, the end-to-end typed edit), `test_cli.py` +9
+  (display order, numbers mapped to positions, mistakes asked again, a removed finding cannot be edited, no changes,
+  `E` returns the edit, end of input during an edit = no, Ctrl+C not swallowed, report numbers match the dialog);
+  4 earlier CLI tests updated for the numbers and `[y/n/e]`.
+- **Break-checks** (each made tests fail, then restored): no loop back after an edit; shown numbers not mapped to
+  positions; a finding removed and edited allowed; other fields allowed in an edit; a new message not validated; an
+  empty edit resumes the graph.
 
 ## Sub-phase 6.1: Approval node (done)
 What works now:
@@ -1942,4 +1989,5 @@ have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipp
   -m reviewer review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with
   `MAX_AGENT_ROUNDS=2`; budget about 11 of 20 requests. **Since 6.1 the CLI asks for approval: answer `n`** (or pipe
   `n`). Then mark 5.6 done and ask the Phase 5 interview questions.
-- Then Sub-phase 6.2: edit option (`e`: remove findings by number, edit a message, then ask again).
+- Then Sub-phase 6.3: publisher (dry run): `publisher.py` formats a summary plus inline comments; with
+  `PUBLISH_DRY_RUN=true` it only prints. Includes the 6.3 MUST on @mentions, links and markdown.

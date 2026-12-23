@@ -4,7 +4,9 @@ ReviewState is a TypedDict, LangGraph's recommended state type (4.1). The data i
 Pydantic models, so values are validated where they are created (in the node that builds them).
 A Pydantic state would only validate the graph's input, not what each node writes.
 
-Each key is written by exactly one node, so there are no reducers: an update replaces the value.
+An update replaces the value (no reducers). Each key is written by one node, except final_findings: validate
+writes it, and human_approval may replace it with an edited copy (6.2). They run one after the other, so plain
+replacement is right.
 """
 
 from typing import Literal, TypedDict
@@ -119,6 +121,6 @@ class ReviewState(TypedDict, total=False):
     repo_dir: str  # checkout: folder relative to WORKSPACE_DIR (what the MCP tools take)
     static_findings: list[Finding]  # static_scan
     candidate_findings: list[Finding]  # investigate
-    final_findings: list[Finding]  # validate: static findings + the LLM findings that passed both checks
+    final_findings: list[Finding]  # validate: static + LLM findings that passed both checks; edited at approval
     dropped_findings: list[DroppedFinding]  # validate: every dropped LLM finding with its reason (for 7.5)
     approval: Approval | None  # human_approval

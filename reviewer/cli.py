@@ -10,17 +10,20 @@ The repo must be in ALLOWED_REPOS. That is checked before any server starts (4.5
 Output (5.6): the final findings grouped by severity, then one line with the LLM calls, tokens and total time.
 `--debug` adds the findings validate dropped, with their reasons.
 
-Approval (6.1): when there are findings, the report is printed and the CLI asks "Publish this review? [y/n]"
-(y/yes/n/no, any letter case; anything else asks again). End of input counts as "no", the safe answer. The time
-spent waiting for the answer is not part of "Total time".
+Approval (6.1, 6.2): when there are findings, the report is printed with numbered findings and the CLI asks
+"Publish this review? [y/n/e]" (y/yes/n/no/e/edit, any letter case; anything else asks again). `e` removes findings
+by number and edits messages; the graph applies the edit and the updated report is shown before the next question.
+End of input counts as "no", the safe answer. The time spent at the prompt is not part of "Total time".
 """
 
 import argparse
 import asyncio
+import re
 import sys
 import unicodedata
 from collections.abc import Callable
 from time import monotonic
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -44,8 +47,10 @@ SEVERITIES = ("high", "medium", "low")
 
 NO_PYTHON_FILES = "No Python files changed in this PR; nothing to review (only .py files are reviewed, D13)."
 INTERRUPTED = "Interrupted: review stopped."
-PROMPT = "Publish this review? [y/n] "
-YES, NO = frozenset({"y", "yes"}), frozenset({"n", "no"})
+PROMPT = "Publish this review? [y/n/e] "
+YES, NO, EDIT = frozenset({"y", "yes"}), frozenset({"n", "no"}), frozenset({"e", "edit"})
+REMOVE_PROMPT = "Remove findings (numbers, e.g. 2 3; Enter for none): "
+EDIT_PROMPT = "Edit a message: finding number (Enter when done): "
 NOTHING_TO_PUBLISH = "Nothing to publish."
 REJECTED = "Rejected: nothing was published."
 APPROVED_DRY_RUN = "Approved. Dry run (PUBLISH_DRY_RUN=true): nothing was posted."
@@ -85,9 +90,15 @@ def check_allowed(settings: Settings, pr: PRRef) -> None:
                               "add it to .env if it is your own or a public repo (D18).")
 
 
-def _finding_lines(f: Finding) -> list[str]:
+def display_order(findings: list[Finding]) -> list[int]:
+    """Positions in `findings` in the order they are shown and numbered: severity (high first), file, line."""
+    return sorted(range(len(findings)),
+                  key=lambda i: (SEVERITIES.index(findings[i].severity), findings[i].file, findings[i].line))
+
+
+def _finding_lines(number: int, f: Finding) -> list[str]:
     rule = f" {safe(f.rule_id)}" if f.rule_id else ""
-    return [f"  {safe(f.file)}:{f.line}  {f.category}  {f.source}{rule}", f"    {safe(f.message)}",
+    return [f"  [{number}] {safe(f.file)}:{f.line}  {f.category}  {f.source}{rule}", f"    {safe(f.message)}",
             *(f"    > {line}" for line in safe(f.evidence, keep_newlines=True).splitlines())]
 
 
@@ -111,11 +122,12 @@ def format_report(state: ReviewState, debug: bool = False) -> str:
     else:
         counts = ", ".join(f"{len(groups[s])} {s}" for s in SEVERITIES)
         lines.append(f"Findings ({len(findings)}): {counts}")
-        for severity in SEVERITIES:
-            if groups[severity]:
-                lines.append(severity.upper())
-                for f in sorted(groups[severity], key=lambda f: (f.file, f.line)):
-                    lines.extend(_finding_lines(f))
+        shown_severity = None
+        for number, i in enumerate(display_order(findings), start=1):
+            if findings[i].severity != shown_severity:
+                shown_severity = findings[i].severity
+                lines.append(shown_severity.upper())
+            lines.extend(_finding_lines(number, findings[i]))
     if debug:
         dropped = state.get("dropped_findings", [])
         lines += ["", f"Dropped ({len(dropped)}):" if dropped else "Dropped: none"]
@@ -125,22 +137,68 @@ def format_report(state: ReviewState, debug: bool = False) -> str:
     return "\n".join(lines)
 
 
-def ask_approval(state: ReviewState, debug: bool = False, read: Callable[[str], str] | None = None) -> Approval:
-    """Print the report (escaped like every report, D14) and ask until the answer is yes or no."""
+def _numbers(text: str) -> list[int] | None:
+    """ "2 3" or "2,3" -> [2, 3]; None if anything else is in the text."""
+    parts = [part for part in re.split(r"[\s,]+", text.strip()) if part]
+    return [int(part) for part in parts] if all(part.isdigit() for part in parts) else None
+
+
+def edit_dialog(findings: list[Finding], read: Callable[[str], str]) -> dict[str, Any]:
+    """Ask which findings to remove and which messages to change, by the numbers shown in the report. Returns the
+    edit for the graph, with 0-based positions in `findings` (6.2). Raises EOFError if input ends."""
+    order = display_order(findings)  # number n is findings[order[n - 1]]
+    count = len(order)
+    while True:
+        numbers = _numbers(read(REMOVE_PROMPT))
+        if numbers is not None and all(1 <= n <= count for n in numbers):
+            break
+        print(f"Please give numbers from 1 to {count}, or press Enter.")
+    removed = {order[n - 1] for n in numbers}
+    messages: dict[int, str] = {}
+    while True:
+        text = read(EDIT_PROMPT).strip()
+        if not text:
+            break
+        number = _numbers(text)
+        if number is None or len(number) != 1 or not 1 <= number[0] <= count:
+            print(f"Please give one number from 1 to {count}, or press Enter.")
+            continue
+        position = order[number[0] - 1]
+        if position in removed:
+            print(f"[{number[0]}] is being removed.")
+            continue
+        new = read(f"New message for [{number[0]}]: ").strip()
+        if new:
+            messages[position] = new
+        else:
+            print("Empty message: the old one is kept.")
+    return {"remove": sorted(removed), "messages": [[i, text] for i, text in sorted(messages.items())]}
+
+
+def ask_approval(state: ReviewState, debug: bool = False,
+                 read: Callable[[str], str] | None = None) -> Approval | dict[str, Any]:
+    """Print the report (escaped like every report, D14) and ask until the answer is yes, no or an edit."""
+    read = read or input
     print(format_report(state, debug=debug))
     print()
-    while True:
-        try:
-            answer = (read or input)(PROMPT).strip().lower()
-        except EOFError:  # stdin closed (e.g. piped input ran out): never publish without a yes
-            print()
-            print("No answer (end of input): treated as no.")
-            return "rejected"
-        if answer in YES:
-            return "approved"
-        if answer in NO:
-            return "rejected"
-        print("Please answer y or n.")
+    try:
+        while True:
+            answer = read(PROMPT).strip().lower()
+            if answer in YES:
+                return "approved"
+            if answer in NO:
+                return "rejected"
+            if answer in EDIT:
+                edit = edit_dialog(state["final_findings"], read)
+                if edit["remove"] or edit["messages"]:
+                    return edit
+                print("No changes.")
+                continue
+            print("Please answer y, n or e.")
+    except EOFError:  # stdin closed (e.g. piped input ran out): never publish without a yes
+        print()
+        print("No answer (end of input): treated as no.")
+        return "rejected"
 
 
 def outcome(state: ReviewState) -> str | None:
@@ -179,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     started = monotonic()
     waited = []  # seconds spent at the prompt; not part of the review time
 
-    def ask(state: ReviewState) -> Approval:
+    def ask(state: ReviewState) -> Approval | dict[str, Any]:
         asked_at = monotonic()
         try:
             return ask_approval(state, debug=args.debug)

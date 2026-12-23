@@ -87,7 +87,7 @@ def test_review_prints_the_findings(env, capsys):
         "\n"
         "Findings (1): 0 high, 1 medium, 0 low\n"
         "MEDIUM\n"
-        "  shop/catalog.py:55  security  bandit B608\n"
+        "  [1] shop/catalog.py:55  security  bandit B608\n"
         "    B608 hardcoded_sql_expressions: Possible SQL injection.\n"
         "    > f\"SELECT ... WHERE name = '{name}'\"\n"
         "\n"
@@ -95,7 +95,7 @@ def test_review_prints_the_findings(env, capsys):
         "\n"
         "LLM groq openai/gpt-oss-120b: 3 call(s) (+2 from cache), 4,660 tokens. Total time 24.1 s.\n"
     )
-    assert env.prompts == ["Publish this review? [y/n] "]  # the 40 s at the prompt are not in the total
+    assert env.prompts == ["Publish this review? [y/n/e] "]  # the 40 s at the prompt are not in the total
 
 
 def test_no_findings(env, capsys):
@@ -244,7 +244,7 @@ def test_every_printed_pr_text_is_escaped(env, capsys):
     assert "\x1b" not in out and "\x07" not in out
     assert "PR #1: Fix \\x1b[1Atypo" in out
     assert "by me\\x1b[0m," in out
-    assert "  shop/x\\x1b[2J.py:3  bug  ruff E722" in out
+    assert "  [1] shop/x\\x1b[2J.py:3  bug  ruff E722" in out
     assert "    > except:  # \\x1b[8m\n    > hidden" in out  # evidence keeps its line breaks
 
 
@@ -285,9 +285,9 @@ def test_findings_are_grouped_by_severity(env, capsys):
     headers = [(i, line) for i, line in enumerate(out) if line in ("HIGH", "MEDIUM", "LOW")]
     assert [h for _, h in headers] == ["HIGH", "MEDIUM", "LOW"]
     firsts = [out[i + 1] for i, _ in headers]
-    assert firsts == ["  shop/orders.py:3  bug  llm", "  shop/catalog.py:55  security  bandit B608",
-                      "  shop/orders.py:9  bug  llm"]
-    assert "  shop/orders.py:68  error_handling  llm" in out
+    assert firsts == ["  [1] shop/orders.py:3  bug  llm", "  [3] shop/catalog.py:55  security  bandit B608",
+                      "  [4] shop/orders.py:9  bug  llm"]
+    assert "  [2] shop/orders.py:68  error_handling  llm" in out  # numbered across the groups
 
 
 def test_dropped_findings_only_with_debug(env, capsys):
@@ -344,12 +344,12 @@ def test_no_rejects(env, capsys, answer):
 
 
 def test_other_answers_ask_again(env, capsys):
-    env.answers[:] = ["", "maybe", "e", "yess", "n"]
+    env.answers[:] = ["", "maybe", "x", "yess", "n"]
 
     assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
 
     out = capsys.readouterr().out
-    assert len(env.prompts) == 5 and out.count("Please answer y or n.") == 4
+    assert len(env.prompts) == 5 and out.count("Please answer y, n or e.") == 4
     assert "Rejected: nothing was published." in out
 
 
@@ -406,3 +406,90 @@ def test_publish_error_is_one_line(env, capsys):
 
     assert capsys.readouterr().err.splitlines()[-1] == (
         "Error: Real publishing comes in Sub-phase 6.4; set PUBLISH_DRY_RUN=true.")
+
+
+# --- 6.2: edit dialog ---------------------------------------------------------------------------------------------
+
+
+def reader(*answers):
+    """read() for the dialog: gives the answers in turn (an exception is raised), records the prompts."""
+    queue, prompts = list(answers), []
+
+    def read(prompt):
+        prompts.append(prompt)
+        answer = queue.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    read.prompts = prompts
+    return read
+
+
+LOW, HIGH = llm_finding(9, "low"), llm_finding(3, "high")  # in final_findings as [LOW, B608, HIGH]
+SHOWN = [LOW, B608, HIGH]  # shown as [1] HIGH, [2] B608 (medium), [3] LOW
+
+
+def test_display_order_is_severity_then_file_then_line():
+    assert cli.display_order(SHOWN) == [2, 1, 0]
+
+
+def test_edit_dialog_maps_shown_numbers_to_positions():
+    read = reader("3, 2", "1", "Better text.", "")
+
+    edit = cli.edit_dialog(SHOWN, read)
+
+    assert edit == {"remove": [0, 1], "messages": [[2, "Better text."]]}  # [3] = LOW at 0, [2] = B608 at 1
+    assert read.prompts == [cli.REMOVE_PROMPT, cli.EDIT_PROMPT, "New message for [1]: ", cli.EDIT_PROMPT]
+
+
+def test_edit_dialog_asks_again_after_mistakes(capsys):
+    read = reader("4", "two", "", "0", "1 2", "x", "2", "", "")
+
+    edit = cli.edit_dialog(SHOWN, read)
+
+    out = capsys.readouterr().out
+    assert out.count("Please give numbers from 1 to 3, or press Enter.") == 2
+    assert out.count("Please give one number from 1 to 3, or press Enter.") == 3
+    assert "Empty message: the old one is kept." in out
+    assert edit == {"remove": [], "messages": []}
+
+
+def test_a_removed_finding_cannot_be_edited(capsys):
+    edit = cli.edit_dialog(SHOWN, reader("1", "1", ""))
+
+    assert "[1] is being removed." in capsys.readouterr().out
+    assert edit == {"remove": [2], "messages": []}
+
+
+def test_edit_with_no_changes_asks_again(capsys):
+    state = final_state(SHOWN)
+
+    answer = cli.ask_approval(state, read=reader("e", "", "", "n"))
+
+    assert answer == "rejected" and "No changes." in capsys.readouterr().out
+
+
+def test_ask_returns_the_edit():
+    answer = cli.ask_approval(final_state(SHOWN), read=reader("E", "2", "", "y"))
+
+    assert answer == {"remove": [1], "messages": []}  # resumed as an edit; the graph asks again afterwards
+
+
+def test_end_of_input_during_an_edit_means_no(capsys):
+    answer = cli.ask_approval(final_state(SHOWN), read=reader("edit", "1", "1", EOFError()))
+
+    assert answer == "rejected"
+    assert "No answer (end of input): treated as no." in capsys.readouterr().out
+
+
+def test_ctrl_c_during_an_edit_is_not_swallowed():
+    with pytest.raises(KeyboardInterrupt):
+        cli.ask_approval(final_state(SHOWN), read=reader("e", KeyboardInterrupt()))
+
+
+def test_numbers_in_the_report_match_the_dialog(capsys):
+    cli.ask_approval(final_state(SHOWN), read=reader("n"))
+
+    out = capsys.readouterr().out
+    assert out.index("[1] shop/orders.py:3") < out.index("[2] shop/catalog.py:55") < out.index("[3] shop/orders.py:9")

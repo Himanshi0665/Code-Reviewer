@@ -348,3 +348,97 @@ async def test_each_review_gets_its_own_thread(fake_nodes, fake_servers, monkeyp
     await run_review(load_settings(env_file=None), PR1, LLM, lambda state: "rejected")
 
     assert len(threads) == 4 and threads[0] == threads[1] and threads[2] == threads[3] and threads[0] != threads[2]
+
+
+# --- 6.2: edits ---------------------------------------------------------------------------------------------------
+
+F2 = Finding(file="b.py", line=2, category="security", severity="medium", message="second", evidence="eval(s)",
+             source="llm")
+F3 = Finding(file="c.py", line=3, category="missing_test", severity="low", message="third", evidence="def f():",
+             source="llm")
+
+
+def answers(*items):
+    """An ask() that gives these answers in turn and records the findings it was shown."""
+    shown = []
+
+    def ask(state):
+        shown.append(list(state["final_findings"]))
+        return items[len(shown) - 1]
+
+    ask.shown = shown
+    return ask
+
+
+def published(fake_nodes):
+    return [state["final_findings"] for name, _, state in fake_nodes if name == "publish"]
+
+
+@pytest.mark.anyio
+async def test_edited_findings_are_the_ones_passed_to_publish(fake_nodes, fake_servers):
+    """Done when (6.2): remove one finding and edit one message, see them, then approve."""
+    fake_nodes.findings.extend([F1, F2, F3])
+    ask = answers({"remove": [2], "messages": [[1, "Use ast.literal_eval."]]}, "approved")
+
+    final = await run_review(load_settings(env_file=None), PR1, LLM, ask)
+
+    edited = [F1, F2.model_copy(update={"message": "Use ast.literal_eval."})]
+    assert ask.shown == [[F1, F2, F3], edited]  # the edit is shown before the second question
+    assert published(fake_nodes) == [edited]  # what you see is what gets posted
+    assert final["final_findings"] == edited and final["approval"] == "approved"
+
+
+@pytest.mark.anyio
+async def test_edit_then_reject_publishes_nothing(fake_nodes, fake_servers):
+    fake_nodes.findings.extend([F1, F2])
+
+    final = await run_review(load_settings(env_file=None), PR1, LLM, answers({"remove": [0]}, "rejected"))
+
+    assert published(fake_nodes) == [] and final["approval"] == "rejected"
+
+
+@pytest.mark.anyio
+async def test_removing_every_finding_ends_without_asking_again(fake_nodes, fake_servers):
+    fake_nodes.findings.extend([F1, F2])
+    ask = answers({"remove": [0, 1]})
+
+    final = await run_review(load_settings(env_file=None), PR1, LLM, ask)
+
+    assert len(ask.shown) == 1 and published(fake_nodes) == []
+    assert final["final_findings"] == [] and final["approval"] is None
+
+
+@pytest.mark.anyio
+async def test_many_edits_in_a_row(fake_nodes, fake_servers):
+    fake_nodes.findings.append(F1)
+    edits = [{"messages": [[0, f"message {n}"]]} for n in range(30)]
+    ask = answers(*edits, "approved")
+
+    await run_review(load_settings(env_file=None), PR1, LLM, ask)
+
+    assert len(ask.shown) == 31
+    assert [f.message for f in published(fake_nodes)[0]] == ["message 29"]
+
+
+@pytest.mark.anyio
+async def test_typed_edit_end_to_end(fake_nodes, fake_servers, capsys, monkeypatch):
+    """The real prompt (cli.ask_approval) with typed answers, and the real graph with fake nodes: the numbers the
+    person types (in display order) reach publish as the right findings."""
+    from reviewer import cli
+
+    fake_nodes.findings.extend([F3, F2, F1])  # positions 0, 1, 2; shown as [1] high a.py, [2] b.py, [3] c.py
+    typed = iter(["e", "3", "1", "Fix the bare except.", "", "y"])  # remove [3], edit [1]'s message, then yes
+
+    def short_report(state, debug=False):  # the fake state has no PR info; show only the numbered files
+        findings = state["final_findings"]
+        return "\n".join(f"[{n}] {findings[i].file}" for n, i in enumerate(cli.display_order(findings), start=1))
+
+    monkeypatch.setattr(cli, "format_report", short_report)
+
+    await run_review(load_settings(env_file=None), PR1, LLM,
+                     lambda state: cli.ask_approval(state, read=lambda prompt: next(typed)))
+
+    out = capsys.readouterr().out
+    assert out.index("[1] a.py\n[2] b.py\n[3] c.py\n") < out.index("[1] a.py\n[2] b.py\n\n")  # updated report
+    (posted,) = published(fake_nodes)
+    assert [(f.file, f.message) for f in posted] == [("b.py", "second"), ("a.py", "Fix the bare except.")]

@@ -45,7 +45,8 @@ from reviewer.state import CHECKPOINT_TYPES, Approval, PRRef, ReviewState
 
 logger = logging.getLogger(__name__)
 
-Ask = Callable[[ReviewState], Approval]  # shows the paused state to a person and returns their decision
+# Shows the paused state to a person and returns their decision: "approved", "rejected" or an edit (6.2).
+Ask = Callable[[ReviewState], Approval | dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,12 @@ def _after_validate(state: ReviewState) -> str:
 
 
 def _after_approval(state: ReviewState) -> str:
-    return "publish" if state["approval"] == "approved" else END
+    """approved -> publish; rejected -> END; an edit (approval None) -> ask again, or END if nothing is left (6.2)."""
+    if state["approval"] == "approved":
+        return "publish"
+    if state["approval"] is None and state["final_findings"]:
+        return "human_approval"
+    return END
 
 
 def _after_fetch(state: ReviewState) -> str:
@@ -121,7 +127,7 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStat
     graph.add_edge("static_scan", "investigate")
     graph.add_edge("investigate", "validate")
     graph.add_conditional_edges("validate", _after_validate, ["human_approval", END])
-    graph.add_conditional_edges("human_approval", _after_approval, ["publish", END])
+    graph.add_conditional_edges("human_approval", _after_approval, ["publish", "human_approval", END])
     graph.add_edge("publish", END)
     return graph.compile(checkpointer=checkpointer)
 
@@ -143,7 +149,7 @@ async def run_review(settings: Settings, pr: PRRef, llm: LLM, ask: Ask) -> Revie
         graph = build_graph(checkpointer=new_checkpointer())
         config = {"configurable": {"thread_id": uuid.uuid4().hex}}
         result = await graph.ainvoke({"pr": pr}, config, context=context)
-        while "__interrupt__" in result:  # one pause in 6.1; 6.2's edit asks again
+        while "__interrupt__" in result:  # paused again after every edit (6.2)
             answer = ask((await graph.aget_state(config)).values)
             result = await graph.ainvoke(Command(resume=answer), config, context=context)  # same context again
         return result
