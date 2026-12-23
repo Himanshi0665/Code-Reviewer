@@ -18,7 +18,8 @@
 - **Done:** Sub-phase 6.2 (edit option).
 - **Done:** Sub-phase 6.3 (publisher, dry run).
 - **Done:** Sub-phase 6.4 (publisher, real): the review appears on demo PR #1.
-- **Next:** Sub-phase 6.5 (safety tests), then the Phase 6 interview questions.
+- **Done:** Sub-phase 6.5 (safety tests). **Phase 6 complete**; Phase 6 interview questions asked.
+- **Next:** Phase 7, Sub-phase 7.1 (full dataset). Before any Gemini eval run: the deferred 5.6 Gemini runs.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -29,7 +30,8 @@
   https://example.com www.example.com ![img](https://example.com/x.png) <img src=x>` rendered as plain text:
   `@​Himanshi0665` (zero-width space kept, no mention), the markdown link and image as literal text, **no
   autolink for the bare URL or `www.`**, and `<img src=x>` as `&lt;img src=x&gt;`. Escaped punctuation shows
-  without backslashes (e.g. `hardcoded_sql_expressions:`). **6.5 should keep the offline tests for this.**
+  without backslashes (e.g. `hardcoded_sql_expressions:`). **Kept offline in 6.5** (`test_safety.py`: the exact
+  Post B escaping, and the same text typed at the edit prompt reaching the request neutralized).
 - **LESSON (your note, 6.4): the 3.1 token check only proved read access.** Any token can read a public repo, so
   reading demo-repo with `GITHUB_WRITE_TOKEN` could not catch a write token with **no repository access and no
   permissions**, which is what it had. The first live post got HTTP 403. You fixed the token (only
@@ -46,13 +48,14 @@
   untrusted PR content, D14), and messages typed at the edit prompt, become real GitHub comments. The publisher
   must **neutralize @mentions** (so no one gets pinged, e.g. insert a zero-width joiner or wrap them in code) and
   **consider links and markdown** (e.g. images that load remote URLs, links that hide their target, HTML, headings
-  or tables that break the layout) before posting. Evidence lines go in code blocks. **6.5 should test it.**
+  or tables that break the layout) before posting. Evidence lines go in code blocks. **Tested (6.3, 6.5).**
 - **RULE for 6.3-6.5: "What you see is what gets posted" (your rule, 6.1).** The findings shown at the approval
   prompt are exactly the ones published, with nothing re-run or changed in between (6.2's edits are the only
   change, and they are shown again before the next question). **6.5 must test it.** Today: `ask` gets the paused
   state from the checkpoint, and publish reads the same `final_findings` from it after the resume (a 6.1 test
   checks they are equal). Since 6.2 an edit is applied by the graph, and the next question shows the edited
-  findings (tests check that publish gets exactly the findings shown last).
+  findings (tests check that publish gets exactly the findings shown last). **6.5 tests it on the wire:** the one
+  HTTP request equals the review built from the findings shown at the last prompt, after a typed edit.
 - **ANSWERED in 5.5: the judge rejected PR #2's planted bug** (`shop/orders.py:68`), reason *"Speculative about
   required behavior; code alone doesn't prove missing error handling is a bug."* Root cause: the judge prompt did
   not define the categories, so it judged "is missing error handling a bug?" by its own standard (and its +-5
@@ -893,6 +896,48 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 6.5: Safety tests (done)
+What works now:
+- **Audit first (plan approved):** most rules were already tested layer by layer in 6.1-6.4 (the CLI with a fake
+  graph, the graph with a fake publish, the node and `post_review` with a mocked transport). The gap: **no test
+  joined the layers and checked what actually reaches GitHub's API.** Only the gaps were filled; no existing test
+  was duplicated or changed.
+- **`tests/test_safety.py` (new, 29 tests):** the real CLI (typed answers), graph, `human_approval`, publish node and
+  `post_review`; faked: the MCP servers, the nodes before approval (3 fixed findings) and GitHub (a recording httpx
+  transport). **Real network access fails the test** (httpx's network transport is patched to raise).
+  1. **No publish without `y`** (real mode, write token set): `n`, `no`, `NO`, end of input, garbage then `n`, edit
+     then `n`, edit then end of input (2 cases), Ctrl+C -> **0 requests**. `y`, `Y`, `yes`, ` YES ` -> exactly 1
+     request. A second review of the same PR is asked again (1 request for `y` then `n`).
+  2. **No publish outside `ALLOWED_REPOS`:** `run_review` called directly (no CLI check) with the repo not allowed
+     and "approved" -> `PublishError`, 0 requests. 7 ASCII lookalikes refused by `is_allowed` (`demo-repo-evil`,
+     `demo-rep`, `demo_repo`, `demo-repo.git`, `Himanshi066`, `Himanshi06650`, `other`). **A Unicode lookalike
+     (Cyrillic `е`, your answer) is refused by `PRRef` at the CLI:** exit 2, "invalid repository name or PR
+     number", no server started, 0 requests.
+  3. **A dry run never calls the API:** `PUBLISH_DRY_RUN` unset (default), `true`, `TRUE`, with a write token and
+     `y` -> 0 requests, the dry-run review printed.
+  4. **What you see is what gets posted:** remove [3] and edit [1] at the prompt, then `y` -> the request body
+     equals `review_payload(build_review(findings shown last), head SHA)`; the removed finding is nowhere in it.
+  5. **Neutralizing:** the exact Post B text gives exactly the escaping GitHub rendered safely in 6.4; the same text
+     typed at the edit prompt reaches the request with no mention and no unescaped link, image or tag.
+- **Done when: all safety tests pass.** **987 passed** (up from 958); ruff clean; no production code changed.
+- **Seen while writing them:** LangGraph adds a note ("During task with name 'publish' ...") to an exception raised
+  in a node; `str(exc)`, which the CLI prints, does not include it (pytest's `match` does).
+- **Break-checks** (each made `test_safety.py` fail on its own, then restored, `__pycache__` cleared before and
+  after): `n` accepted as approval; end of input treated as yes; no allow-list check at publish; a dry run that
+  posts; an edit that posts without a new `y`; publish rebuilt from the pre-approval findings; no mention
+  neutralizing.
+
+## Phase 6 summary
+A human approves every review before anything is posted. LangGraph's `interrupt()` with an in-memory checkpointer
+pauses the graph; the CLI shows numbered findings and asks `y / n / e`; `e` removes findings or replaces messages,
+and the edited list is shown again (a conditional edge back to the approval node). The publisher builds one
+GitHub review (summary plus inline comments on changed lines, `COMMENT` only), makes LLM and PR text safe for
+markdown (escaped punctuation, zero-width space after `@`, long code fences, control characters escaped;
+confirmed in GitHub's rendered HTML), and posts it with the demo-repo-only write token: one request, never
+retried, pinned to the reviewed commit, `ALLOWED_REPOS` checked again just before. `PUBLISH_DRY_RUN=true` stays
+the default. Live: the review is on demo PR #1; a safety-test post on PR #3 was checked and cleaned up. End-to-end
+safety tests prove nothing reaches GitHub without `y`, outside `ALLOWED_REPOS` or in a dry run. 987 tests passing.
 
 ## Sub-phase 6.4: Publisher, real (done)
 What works now:
@@ -2138,6 +2183,6 @@ have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipp
 - By Phase 7 at the latest (deferred from 5.6): the Gemini full-review runs, `LLM_PROVIDER=gemini python -m reviewer
   review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; answer
   `n` at the approval prompt; stop on repeated 503s or when the quota runs out.
-- Sub-phase 6.5: safety tests: no publish without `y`; no publish to repos outside `ALLOWED_REPOS`; dry run never
-  calls the API; "what you see is what gets posted"; the @mention/link/markdown neutralizing. Then the Phase 6
-  interview questions.
+- Phase 7, Sub-phase 7.1: full dataset (create the new eval PRs only now that the prompts are final; never tune
+  prompts on them; report PRs #1-3 separately). Before any Gemini eval run: the deferred 5.6 Gemini full-review
+  runs. Renew the tokens before 2027-03-22 if Phase 7 runs would cross it.
