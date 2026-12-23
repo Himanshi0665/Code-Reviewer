@@ -34,8 +34,9 @@
   answers 404). **You confirmed: the diagrams render correctly on GitHub.**
 - **Done:** Sub-phase 8.2 (README), approved by you with three small changes; screenshot added.
 - **Done:** Sub-phase 8.3 (fresh setup test): no secret in the git history (2 scanners), a fresh clone works by
-  following the README, pip-audit clean. **Part C (checks after the repo becomes public) is listed in the 8.3
-  section, for you to run once you flip it.**
+  following the README, pip-audit clean. **The repo is public (2026-12-23).** Part C checks passed (clone, README,
+  license, PR #1 link, and secret scanning "No secrets found", checked by you). You enabled secret scanning and
+  push protection.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1065,6 +1066,28 @@ server).**
 3. The Security tab: no secret-scanning alerts (GitHub scans public repos' history).
 4. The demo PR #1 review link opens when logged out.
 5. If any of these fails, fix it in a small follow-up commit.
+
+**Part C results (2026-12-23, after you made the repo public; all requests anonymous unless noted):**
+1. **Clone: OK.** `git clone https://github.com/Himanshi0665/Code-Reviewer.git` with credential helpers and prompts
+   off: HEAD `37630c0` (= local `main` and `refs/heads/main` on GitHub); tag `prompts-frozen` object `1f84618`,
+   commit `53da39f`, both equal to local. No `.env` in the clone. The repo API answers 200 with
+   `"private": false`.
+2. **README: OK.** GitHub's own rendering (REST API, `application/vnd.github.html+json`): 2 Mermaid sections
+   (`data-type="mermaid"`, handed to GitHub's Mermaid renderer; the diagrams themselves were checked by eye in 8.1
+   and are byte-identical to `docs/architecture.md`); the screenshot is served (200, `image/png`, byte-identical to
+   the committed file); all 13 in-page anchors exist; all relative links answer 200 (`LICENSE`, 3 `docs/*.md`, the
+   image, `evals/RESULTS.md`), and `RESULTS.md#results` and `#lessons` exist in RESULTS.md's rendering. External
+   links (uv docs, demo-repo) answer 200. **License detected:** the repo API shows `MIT License` (`spdx_id`
+   `MIT`).
+3. **Secret-scanning alerts: OK, checked by you in the Security tab: "No secrets found."** I could not check it:
+   the alerts API answers 401 anonymously and 403 with the read token ("Resource not accessible by personal access
+   token", needs `secret_scanning_alerts=read`); not widened on purpose, the read token stays public-only. This
+   agrees with Part A (2 scanners, no real secret in the history). **You also enabled secret scanning and push
+   protection** on the repo, so a pushed secret is now blocked or reported by GitHub.
+4. **PR #1 review link: OK.** `https://github.com/Himanshi0665/demo-repo/pull/1` without cookies: 200, and the page
+   contains `pullrequestreview-6476470904`; the review is public in the API (state `COMMENTED`, by Himanshi0665,
+   2026-12-23 09:20 UTC).
+5. No fix needed.
 
 ## Sub-phase 8.2: README (done; approved by you)
 - **`README.md`** (new, ~280 lines), in the spec's order plus your additions: summary; headline with counts,
