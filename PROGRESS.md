@@ -19,7 +19,8 @@
 - **Done:** Sub-phase 6.3 (publisher, dry run).
 - **Done:** Sub-phase 6.4 (publisher, real): the review appears on demo PR #1.
 - **Done:** Sub-phase 6.5 (safety tests). **Phase 6 complete**; Phase 6 interview questions asked.
-- **Next:** Phase 7, Sub-phase 7.1 (full dataset). Before any Gemini eval run: the deferred 5.6 Gemini runs.
+- **In progress:** Sub-phase 7.1 (full dataset). Step 1 done: **prompts frozen** (see Open questions). Next: the
+  12 new demo-repo PRs (#4-#15). Before any Gemini eval run: the deferred 5.6 Gemini runs.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -62,9 +63,29 @@
   lines did not show `load_order`, which wraps the same calls). **Fix (approved): the investigate prompt's 4
   category lines were added to the judge prompt, word for word** (741 -> 987 characters, guard 1,000). After the
   fix PR #2 is kept (see the 5.5 section).
+- **PROMPTS FROZEN (7.1, 2026-12-23), before any held-out PR was created.** `evals/prompt_freeze.py`:
+  `prompt_fingerprint()` = SHA-256 over a canonical JSON of everything the LLM sees that we wrote: both system
+  prompts, the 5 tool definitions, the nudge and last-round texts, what `investigate_user_message()` and
+  `judge_user_message()` produce for a fixed sample, the limits on how much code the LLM sees
+  (`MAX_CHANGED_CODE_LINES` 120, `MAX_READ_LINES` 80, `MAX_TOOL_RESULT_CHARS` 4000, `MAX_LIST_ITEMS` 20,
+  `JUDGE_CONTEXT` 5, default `MAX_AGENT_ROUNDS` 8, temperature 0) and the default models (Groq
+  `openai/gpt-oss-120b`, Gemini `gemini-3.8-flash`).
+  **Fingerprint: `b531768c707e416669228f4d2440502d731d885b27f67d9c4b4a407166d6d024`.**
+  `tests/test_prompt_freeze.py` fails if it changes; **do not update the hash in Phase 7.** Proof: the commit
+  that adds it is tagged **`prompts-frozen`** (you push the tag to GitHub as public, timestamped proof). The
+  held-out PRs (#4-#15) are created after that commit. Break-checks (each failed the freeze test): judge prompt
+  wording, the investigate message builder, the last-round text, the read limit, the default Groq model, the
+  judge context lines. Note: the fingerprint does not cover the validate code checks or the graph; those are
+  code, not prompts, and 7.5 forbids changing code too.
+- **Phase 7 MUST report counts with percentages (your note, 7.1).** The held-out set is small (10 bug PRs, 2
+  clean), so every recall/precision figure must show the counts too, e.g. "8 of 10 (80%)". One finding moves a
+  percentage by 10 points.
+- **KNOWN LIMITATION for the README (your note, 7.1): the eval bugs were planted by an AI that knows the
+  reviewer's design** (its prompts, categories, tools and limits). That may bias their difficulty, easier or
+  harder, in ways a human-written or real-world bug set would not. The 3 tuned PRs (#1-3) have the same origin.
 - **Phase 7 MUST guard against overfitting (your instruction, 5.5).** PRs #1-3 have now been used to tune the
   prompts (5.2-5.5). So in Phase 7:
-  - create the new eval PRs in 7.1 **only after the prompts are final**;
+  - create the new eval PRs in 7.1 **only after the prompts are final** (done: frozen, see above);
   - **never tune prompts on the new PRs**;
   - **report PRs #1-3 separately** from the new PRs, which are the held-out set.
 - **Phase 7: measure precision and recall before and after the LLM check (your note, 5.5)**, to show what the
