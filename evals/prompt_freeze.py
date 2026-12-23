@@ -27,6 +27,10 @@ from reviewer.prompts import (
 )
 from reviewer.state import Finding, PRInfo
 
+# Recorded on 2026-12-23, before the held-out eval PRs (#4-#15) were created (commit 53da39f, tag prompts-frozen).
+# Do not change it during Phase 7 (tests/test_prompt_freeze.py, and evals/run_eval.py refuses to run otherwise).
+FROZEN_SHA256 = "b531768c707e416669228f4d2440502d731d885b27f67d9c4b4a407166d6d024"
+
 _SAMPLE_INFO = PRInfo(title="Sample PR", author="someone", head_sha="0" * 40, base_ref="main",
                       url="https://github.com/o/r/pull/1", ci_status="failure")
 _SAMPLE_FINDING = Finding(file="pkg/a.py", line=3, category="security", severity="medium", message="m",

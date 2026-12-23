@@ -20,7 +20,8 @@
 - **Done:** Sub-phase 6.4 (publisher, real): the review appears on demo PR #1.
 - **Done:** Sub-phase 6.5 (safety tests). **Phase 6 complete**; Phase 6 interview questions asked.
 - **Done:** Sub-phase 7.1 (full dataset): prompts frozen, then 12 new PRs (#4-#15) on GitHub and labeled.
-- **Next:** Sub-phase 7.2 (eval runner). Before any Gemini eval run: the deferred 5.6 Gemini runs.
+- **In progress:** Sub-phase 7.2 (eval runner). First Groq run stopped after PR #8 (rate limit); resume on a
+  fresh daily quota (see Open questions, 7.2). Before any Gemini eval run: the deferred 5.6 Gemini runs.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -77,6 +78,30 @@
   wording, the investigate message builder, the last-round text, the read limit, the default Groq model, the
   judge context lines. Note: the fingerprint does not cover the validate code checks or the graph; those are
   code, not prompts, and 7.5 forbids changing code too.
+- **RULE for all of Phase 7 (your decision, 7.2): re-run only infrastructure failures.** A PR that failed because
+  of infrastructure (rate limits, 503s, timeouts, network) may be re-run. A PR that failed because of the
+  reviewer's own behavior (e.g. a malformed tool call) may NOT be re-run: re-running until it succeeds would be
+  cherry-picking. No code or prompt change after seeing held-out results.
+- **RULE for 7.3 (your answer, 7.2): errored PRs stay in the results** and are reported as "not reviewed
+  (error)", never silently left out of the scores.
+- **7.2, first Groq eval run (`evals/results/groq-20261223T103706Z.json`, started 2026-12-23 10:37 UTC):**
+  - **PRs #1-#8 ran with the runner uncommitted** (`git_commit` 4bfc7ab, `git_dirty: true`). The code that ran was
+    committed unchanged right after, as the first 7.2 commit ("as run"); `--pause-seconds` and the error kinds
+    came in a later commit. The prompt fingerprint in the file equals the frozen one.
+  - **PR #4: "not reviewed (error)", final (your decision).** Groq HTTP 400 "Tool call validation failed:
+    parameters for tool read_code did not match schema: missing properties: 'start_line', 'end_line'" in round 3.
+    Root cause: the model emitted a malformed `read_code` call; Groq validates tool calls against the schema on
+    its side and rejects the whole request, so investigate's own bad-arguments handling (`BadArguments`, which
+    tells the model what was wrong) never runs. Same family as 5.6's last-round bug. **Not re-run** (the
+    reviewer's own behavior). **For 7.5 and Future Work:** recover from provider-side tool-call rejections (e.g.
+    optional arguments with defaults, or answering the 400 with an error message and one more round).
+  - **PR #8: rate limit (HTTP 429 after retries), re-run on resume (infrastructure).** The 429s had short
+    Retry-After values (1-19 s): Groq's 8K tokens/minute, not the daily limit, hit by back-to-back multi-round PRs.
+    Groq requests on 2026-12-23: about 38 earlier plus about 35 attempts in this run.
+  - **`llm_calls` counts HTTP attempts, including 429 retries** (e.g. PR #6: 11 attempts for 6 requests). 7.3:
+    report attempts, or count requests from the rounds plus judge calls.
+  - **0-cache-hit rule (your answer 1):** PRs #4-#8 all show 0 cache hits (fresh calls). #1-#3 came from the cache
+    (unchanged frozen prompts since 5.6).
 - **Phase 7 MUST report counts with percentages (your note, 7.1).** The held-out set is small (10 bug PRs, 2
   clean), so every recall/precision figure must show the counts too, e.g. "8 of 10 (80%)". One finding moves a
   percentage by 10 points.

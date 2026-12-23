@@ -5,10 +5,14 @@ something the LLM sees has changed. Do not update the hash during Phase 7: chang
 results would tune them on the held-out set (PROGRESS.md, Phase 7 MUST).
 """
 
-from evals.prompt_freeze import frozen_material, prompt_fingerprint
+from evals.prompt_freeze import FROZEN_SHA256, frozen_material, prompt_fingerprint
 from reviewer.prompts import INVESTIGATE_SYSTEM
 
-FROZEN_SHA256 = "b531768c707e416669228f4d2440502d731d885b27f67d9c4b4a407166d6d024"
+RECORDED = "b531768c707e416669228f4d2440502d731d885b27f67d9c4b4a407166d6d024"  # also written here, so moving it is visible
+
+
+def test_the_frozen_hash_is_the_one_recorded_before_the_held_out_prs():
+    assert FROZEN_SHA256 == RECORDED
 
 
 def test_prompts_are_frozen():
