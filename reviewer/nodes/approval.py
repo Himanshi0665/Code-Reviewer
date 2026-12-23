@@ -1,4 +1,4 @@
-"""Steps 6 and 7 (6.1, 6.2): human_approval pauses the graph for my decision; publish is a stand-in until 6.3/6.4.
+"""Steps 6 and 7 (6.1-6.3): human_approval pauses the graph for my decision; publish formats the review (posting: 6.4).
 
 human_approval calls LangGraph's interrupt(). The graph's checkpointer saves the state, and the caller resumes
 with Command(resume="approved" | "rejected") on the same thread_id. On resume LangGraph runs the node again from
@@ -11,8 +11,9 @@ or replace a message, so file, line, evidence and category never change (inline 
 node returns the edited findings with approval None, and the graph comes back to this node (a conditional edge,
 not a loop around interrupt(): LangGraph's advice), so the edited findings are shown before the next question.
 
-publish (stand-in, approved): with PUBLISH_DRY_RUN=true it posts nothing; the CLI says so. With
-PUBLISH_DRY_RUN=false it refuses, because real publishing is built in 6.4.
+publish (6.3): builds the review (reviewer.publisher) from final_findings. With PUBLISH_DRY_RUN=true it posts
+nothing and returns the review for the CLI to print. With PUBLISH_DRY_RUN=false it refuses, because real publishing
+is built in 6.4.
 
 Rule for 6.3-6.5 ("what you see is what gets posted"): the findings shown at the approval prompt are exactly the
 ones published; nothing is re-run or changed in between.
@@ -23,6 +24,7 @@ from typing import Any, get_args
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
+from reviewer.publisher import build_review
 from reviewer.state import Approval, Finding, ReviewState
 
 ANSWERS = frozenset(get_args(Approval))  # "approved", "rejected"
@@ -83,7 +85,9 @@ def human_approval(state: ReviewState) -> dict[str, Any]:
 
 
 def publish(state: ReviewState, dry_run: bool) -> dict[str, Any]:
-    """Stand-in until 6.3 (dry-run output) and 6.4 (posting). Runs only after "approved"."""
+    """Formats the review from final_findings (6.3); posting comes in 6.4. Runs only after "approved".
+
+    Dry run: returns the review for the CLI to print and posts nothing."""
     if not dry_run:
         raise PublishError("Real publishing comes in Sub-phase 6.4; set PUBLISH_DRY_RUN=true.")
-    return {}
+    return {"review": build_review(state)}

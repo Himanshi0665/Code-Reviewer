@@ -17,6 +17,7 @@ from reviewer.nodes.approval import (
     human_approval,
     publish,
 )
+from reviewer.publisher import build_review
 from reviewer.state import Finding, ReviewState
 
 FINDING = Finding(file="a.py", line=1, category="bug", severity="low", message="m", evidence="e", source="llm")
@@ -26,11 +27,13 @@ def test_answers_are_the_approval_values():
     assert ANSWERS == {"approved", "rejected"}
 
 
-def test_publish_stand_in_does_nothing_in_dry_run():
-    assert publish({"final_findings": [FINDING]}, dry_run=True) == {}
+def test_publish_returns_the_review_in_dry_run():
+    state = {"final_findings": [FINDING], "changed_lines": {FINDING.file: [FINDING.line]}}
+
+    assert publish(state, dry_run=True) == {"review": build_review(state)}
 
 
-def test_publish_stand_in_refuses_real_publishing():
+def test_publish_refuses_real_publishing_until_6_4():
     with pytest.raises(PublishError, match=r"^Real publishing comes in Sub-phase 6\.4; set PUBLISH_DRY_RUN=true\.$"):
         publish({"final_findings": [FINDING]}, dry_run=False)
 

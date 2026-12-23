@@ -20,7 +20,9 @@ from reviewer import mcp_clients
 from reviewer.config import load_settings
 from reviewer.graph import ReviewContext, build_graph, new_checkpointer, run_review
 from reviewer.llm import LLMReply, ToolCall
-from reviewer.state import DroppedFinding, Finding, PRRef
+from reviewer.nodes.approval import publish as real_publish
+from reviewer.publisher import build_review
+from reviewer.state import DroppedFinding, Finding, PRRef, Review
 
 FIXTURES = (Path(__file__).parent / "fixtures").resolve()
 PR1 = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
@@ -386,6 +388,22 @@ async def test_edited_findings_are_the_ones_passed_to_publish(fake_nodes, fake_s
     assert ask.shown == [[F1, F2, F3], edited]  # the edit is shown before the second question
     assert published(fake_nodes) == [edited]  # what you see is what gets posted
     assert final["final_findings"] == edited and final["approval"] == "approved"
+
+
+@pytest.mark.anyio
+async def test_real_publish_formats_the_edited_findings_in_dry_run(fake_nodes, fake_servers, monkeypatch):
+    """6.3: with the real publish node, the review is built from exactly the findings shown last."""
+    monkeypatch.setattr(graph_module, "publish", real_publish)
+    fake_nodes.findings.extend([F1, F2])
+    ask = answers({"messages": [[0, "Edited message"]]}, "approved")
+
+    final = await run_review(load_settings(env_file=None), PR1, LLM, ask)
+
+    shown_last = ask.shown[-1]
+    assert final["review"] == build_review({"final_findings": shown_last, "changed_lines": {"a.py": [1]}})
+    assert isinstance(final["review"], Review)
+    assert "Edited message" in final["review"].comments[0].body  # F1 is on a changed line: inline
+    assert "second" in final["review"].body  # F2 (b.py) is not: in the summary
 
 
 @pytest.mark.anyio

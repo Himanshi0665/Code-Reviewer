@@ -14,13 +14,15 @@ Approval (6.1, 6.2): when there are findings, the report is printed with numbere
 "Publish this review? [y/n/e]" (y/yes/n/no/e/edit, any letter case; anything else asks again). `e` removes findings
 by number and edits messages; the graph applies the edit and the updated report is shown before the next question.
 End of input counts as "no", the safe answer. The time spent at the prompt is not part of "Total time".
+
+Dry run (6.3): after "Approved", the review is printed exactly as it would be posted (summary, then each inline
+comment), through safe(), so the zero-width spaces that stop @mentions show as \\u200b.
 """
 
 import argparse
 import asyncio
 import re
 import sys
-import unicodedata
 from collections.abc import Callable
 from time import monotonic
 from typing import Any
@@ -36,7 +38,9 @@ from reviewer.nodes.approval import PublishError
 from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError
 from reviewer.nodes.static_scan import StaticScanError
+from reviewer.publisher import format_dry_run
 from reviewer.state import Approval, Finding, PRRef, ReviewState
+from reviewer.text import safe
 
 # Errors with a clean, safe message of our own: printed as one line, exit code 1. Clearer wording per case
 # comes in 4.6. Anything else is a bug and keeps its traceback.
@@ -59,17 +63,6 @@ INTERRUPTED_EXIT_CODE = 130  # the usual exit code after Ctrl+C
 
 class NotAllowedError(Exception):
     """The repo is not in ALLOWED_REPOS."""
-
-
-def safe(text: str, keep_newlines: bool = False) -> str:
-    """Show control and format characters (Unicode Cc/Cf, e.g. ESC, bidi overrides) as escapes."""
-    out = []
-    for char in text:
-        if (char == "\n" and keep_newlines) or unicodedata.category(char) not in ("Cc", "Cf"):
-            out.append(char)
-        else:
-            out.append(char.encode("unicode_escape").decode("ascii"))
-    return "".join(out)
 
 
 def parse_pr(repo: str, number: int) -> PRRef:
@@ -260,6 +253,9 @@ def main(argv: list[str] | None = None) -> int:
     line = outcome(state)
     if line:
         print(line if waited else f"\n{line}")
+    if "review" in state:  # approved in a dry run: show exactly what would be posted (6.3)
+        print()
+        print(safe(format_dry_run(state["review"]), keep_newlines=True))
     print()
     print(format_stats(llm, monotonic() - started - sum(waited)))
     return 0

@@ -16,10 +16,16 @@
   the latest, see Open questions).
 - **Done:** Sub-phase 6.1 (approval node), started while 5.6's Gemini runs wait (your decision).
 - **Done:** Sub-phase 6.2 (edit option).
-- **Next:** Sub-phase 6.3 (publisher, dry run).
+- **Done:** Sub-phase 6.3 (publisher, dry run).
+- **Next:** Sub-phase 6.4 (publisher, real).
 
 ## Open questions
-- **6.3 MUST make LLM-written text safe to post (your note, 6.2).** Messages written by the LLM (influenced by
+- **6.4 MUST check in the rendered HTML (6.3, your answer 1):** GitHub's docs do not say that a zero-width space
+  after `@` stops a mention, or that backslash-escaping stops bare-URL autolinks (`https\:\/\/...`,
+  `www\.`). After posting to demo PR #1, fetch the review and its comments with the HTML media type and check:
+  no user-mention link, no clickable link from a message, no image. If either fails, change the neutralizing
+  before any other post.
+- **ANSWERED in 6.3: LLM-written text is made safe to post (your note, 6.2; see Decisions 6.3).** Messages written by the LLM (influenced by
   untrusted PR content, D14), and messages typed at the edit prompt, become real GitHub comments. The publisher
   must **neutralize @mentions** (so no one gets pinged, e.g. insert a zero-width joiner or wrap them in code) and
   **consider links and markdown** (e.g. images that load remote URLs, links that hide their target, HTML, headings
@@ -745,6 +751,38 @@
     be edited; an empty new message keeps the old one; no changes -> "No changes." and the same question. End of
     input anywhere -> no; Ctrl+C -> as in 6.1. Everything printed still goes through `safe()` (D14).
 
+- **6.3, publisher dry run (plan approved; your answers 1-4):**
+  - **`reviewer/publisher.py` only formats; no network.** `build_review(state) -> Review` (`body` = summary,
+    `comments` = `ReviewComment(path, line, body)`), built only from `final_findings` and `changed_lines` (what
+    you see is what gets posted). Both models are in `state.py` and `CHECKPOINT_TYPES`; new state key `review`.
+  - **Inline or summary:** a finding on a changed line of its file is an inline comment; any other (e.g. a
+    missing_test finding on a def line outside the diff) is listed in the summary, because GitHub attaches
+    review comments only to the diff. So 6.4 only posts.
+  - **Summary:** `## Automated code review`, counts by severity, the number of inline comments, the findings
+    not on a changed line, and a footer: made by an automated reviewer, approved by a person, can be wrong.
+    Never the PR title or body (D14). **Inline comment:** `**severity · category** (source rule)`, the
+    message, the evidence in a fenced `python` block. Findings ordered by severity, file, line.
+  - **Safe to post (your 6.3 MUST):** for every message, evidence and file path: control and format characters
+    shown as escapes (`safe()`); **every ASCII punctuation character in a message backslash-escaped** (your
+    answer 2; CommonMark escapes, documented by GitHub: links, images, HTML, headings, lists and tables become
+    plain text that reads the same, but formatting the LLM intended is lost); code in fenced blocks and code
+    spans with a fence longer than any backtick run inside (GitHub: wrap ``` in ````); **a zero-width space
+    after every `@`** (your answer 1), also in code. Category and severity come from our own fixed lists and
+    are not escaped. Unverified on GitHub until 6.4 (see Open questions).
+  - **Event `COMMENT` only, never `APPROVE` or `REQUEST_CHANGES` (your answer 4).** GitHub does not let you
+    approve or request changes on your own PR, and the demo PRs and the write token belong to the same account,
+    so `COMMENT` is also the only event that would work there.
+  - **6.4 payload (to re-check in the docs then):** `line` + `side: "RIGHT"` instead of `position` (no diff
+    position counting). Docs checked 2026-12-23: "Create a review for a pull request" lists `body`, `event`
+    (`APPROVE`/`REQUEST_CHANGES`/`COMMENT`; blank = a pending review), `comments[]` with `path`, `body`,
+    `position` or `line`/`side`; 422 = validation failed; it "triggers notifications" and may hit secondary
+    rate limits. No body length limit is stated there.
+  - **Dry run:** the publish node returns `{"review": ...}`; the CLI prints `format_dry_run()` (the summary,
+    then each inline comment with its path and line) after "Approved", through `safe()`, so the zero-width
+    spaces show as `\u200b`. Nodes print nothing. `PUBLISH_DRY_RUN=false` still raises `PublishError` (6.4).
+  - **`safe()` moved to `reviewer/text.py`** (your answer 3), no behaviour change; `cli.py` imports it, and
+    the publisher uses it without importing the CLI.
+
 ## Known limitations
 - **The judge is the same model that made the findings (your note, 5.5): self-agreement bias.** It may accept
   its own model's mistakes too easily (and, as on PR #2, it can also be stricter than the finder). Phase 7 can
@@ -810,6 +848,29 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 6.3: Publisher, dry run (done)
+What works now:
+- `reviewer/publisher.py` formats the approved findings as one review: a summary plus inline comments, with
+  LLM-written and PR text made safe to post (design under Decisions 6.3). With `PUBLISH_DRY_RUN=true` the CLI
+  prints exactly what would be posted.
+- **Done when: the dry-run output looks right for demo PR #1.** Live, Groq from the cache (0 LLM calls), `y`:
+  the summary (`## Automated code review`, "Found 1 issue(s): 1 medium.", "1 of them as inline comments on the
+  changed lines.", the footer) and one inline comment on `shop/catalog.py` line 55 (side RIGHT):
+  `**medium · security** (bandit B608)`, the escaped message (`hardcoded\_sql\_expressions\: ...`), the
+  evidence in a `python` block. Exit 0. PR #3 (cache): its missing_test finding is on a new `def` line, so
+  inline as well; the summary-only path is covered by tests.
+- **Tests (929 passed, up from 870; ruff and bandit clean):** `test_publisher.py` new, 56 tests: mentions,
+  every ASCII punctuation character escaped, letters/non-ASCII kept, 9 markdown/HTML attacks, control
+  characters, fence lengths (3, 4, 6 backticks), code spans, the exact PR #1 review, off-diff findings in the
+  summary, counts and severity order, every finding exactly once, an injected message (mention, link, image,
+  `<img>`, heading) both inline and in the summary, no PR title, the dry-run layout, `COMMENT`.
+  `test_graph.py` +1 (the real publish node builds the review from the findings shown last, after an edit),
+  `test_cli.py` +2 (the review is printed through `safe()` after `y`, not after `n`), `test_approval.py` (the
+  stand-in tests now check the review), `test_state.py` (strict-mode checkpoint for the 2 new models).
+- **Break-checks** (each made tests fail, then restored): no mention neutralizing; no markdown escaping; a fixed
+  3-backtick fence; every finding inline; no control-character escaping in messages; mentions kept in code
+  blocks; the dry run builds no review; the dry run printed without `safe()`.
 
 ## Sub-phase 6.2: Edit option (done)
 What works now:
@@ -2001,5 +2062,6 @@ have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipp
 - By Phase 7 at the latest (deferred from 5.6): the Gemini full-review runs, `LLM_PROVIDER=gemini python -m reviewer
   review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; answer
   `n` at the approval prompt; stop on repeated 503s or when the quota runs out.
-- Sub-phase 6.3: publisher (dry run): `publisher.py` formats a summary plus inline comments; with
-  `PUBLISH_DRY_RUN=true` it only prints. Includes the 6.3 MUST on @mentions, links and markdown.
+- Sub-phase 6.4: publisher (real): post one review via the GitHub REST API with `GITHUB_WRITE_TOKEN` (event
+  `COMMENT`, `line` + `side: RIGHT`), handle API errors, mocked HTTP tests; check the rendered HTML for mentions and
+  links (6.4 MUST under Open questions).

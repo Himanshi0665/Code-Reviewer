@@ -217,7 +217,7 @@ def test_every_model_in_state_is_in_checkpoint_types():
 STRICT_CHECK = """
 import json
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from reviewer.state import CHECKPOINT_TYPES, DroppedFinding, Finding, PRInfo, PRRef
+from reviewer.state import CHECKPOINT_TYPES, DroppedFinding, Finding, PRInfo, PRRef, Review, ReviewComment
 
 finding = Finding(file="a.py", line=1, category="bug", severity="low", message="m", evidence="e", source="llm")
 values = {
@@ -226,6 +226,8 @@ values = {
                      url="https://github.com/a/b/pull/1", ci_status="none"),
     "Finding": finding,
     "DroppedFinding": DroppedFinding(finding=finding, reason="LLM check: weak"),
+    "ReviewComment": ReviewComment(path="a.py", line=1, body="b"),
+    "Review": Review(body="s", comments=[ReviewComment(path="a.py", line=1, body="b")]),
 }
 allowed = JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES)
 plain = JsonPlusSerializer()

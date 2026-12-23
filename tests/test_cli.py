@@ -15,6 +15,7 @@ from reviewer.mcp_clients import MCPConnectionError, MCPToolError
 from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError, GitHubAuthError, PRNotFoundError
 from reviewer.nodes.static_scan import StaticScanError
+from reviewer.publisher import build_review, format_dry_run
 from reviewer.state import DroppedFinding, Finding, PRInfo, PRRef
 
 PR1 = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
@@ -48,7 +49,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("LLM_CACHE", "false")
     monkeypatch.delenv("LLM_MODEL", raising=False)
     calls, answers, prompts = [], ["y"], []
-    result = {"state": final_state([B608]), "error": None}
+    result = {"state": final_state([B608]), "error": None, "publish": False}
 
     async def fake_run_review(settings, pr, llm, ask):
         """Like run_review: asks only when there are findings, then sets the approval."""
@@ -59,6 +60,8 @@ def env(monkeypatch, tmp_path):
         state = dict(result["state"])
         if state["changed_files"] and state["final_findings"]:
             state["approval"] = ask(state)
+        if result["publish"] and state.get("approval") == "approved":  # the real dry-run publish node (6.3)
+            state["review"] = build_review(state)
         return state
 
     def fake_input(prompt):
@@ -96,6 +99,25 @@ def test_review_prints_the_findings(env, capsys):
         "LLM groq openai/gpt-oss-120b: 3 call(s) (+2 from cache), 4,660 tokens. Total time 24.1 s.\n"
     )
     assert env.prompts == ["Publish this review? [y/n/e] "]  # the 40 s at the prompt are not in the total
+
+
+@pytest.mark.parametrize("answer", ["y", "n"])
+def test_dry_run_review_is_printed_only_after_approval(env, capsys, answer):
+    """6.3: after "Approved", exactly what would be posted, through safe() (the zero-width space shows)."""
+    finding = B608.model_copy(update={"message": "Ask @alice \x1b[31m"})
+    env.result.update(state={**final_state([finding]), "changed_lines": {"shop/catalog.py": [55]}}, publish=True)
+    env.answers[:] = [answer]
+
+    assert cli.main(["review", "Himanshi0665/demo-repo", "1"]) == 0
+
+    out = capsys.readouterr().out
+    expected = cli.safe(format_dry_run(build_review(env.result["state"])), keep_newlines=True)
+    if answer == "y":
+        assert f"nothing was posted.\n\n{expected}\n\nLLM groq" in out
+        assert "Ask \\@\\u200balice \\\\x1b\\[31m" in out  # escaped markdown, visible ZWSP and ESC
+        assert "\x1b" not in out and "\u200b" not in out
+    else:
+        assert "Review summary" not in out
 
 
 def test_no_findings(env, capsys):
