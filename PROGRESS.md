@@ -100,6 +100,15 @@
     Groq requests on 2026-12-23: about 38 earlier plus about 35 attempts in this run.
   - **`llm_calls` counts HTTP attempts, including 429 retries** (e.g. PR #6: 11 attempts for 6 requests). 7.3:
     report attempts, or count requests from the rounds plus judge calls.
+  - **Runner changes after the first run (7.2, part 2; no prompt or reviewer change):** each error record gets
+    `error_kind`: "infrastructure" (HTTP 429, "is unavailable (HTTP" 5xx, "did not answer within" timeout,
+    "Could not reach", "rejected the API key") or "reviewer" (anything else, including unknown errors).
+    `--resume` re-runs only infrastructure errors, so PR #4 stays final even with `--prs 4`; old records are
+    classified by their message. `--pause-seconds` (default 60 for Groq, 0 for Gemini, which paces itself) waits
+    only after a PR that made fresh LLM calls. The results file has `notes`; the first run's file records the
+    uncommitted run, PR #4 final and PR #8 re-run.
+  - **PR #8's cache entries:** exactly 2 (16:09:57 round 1 `find_tests_for`, 16:10:07 round 2 `report_findings` on
+    `shop/rates.py`); deleted before the resume so it runs fresh. PR #7's judge entry (16:09:44) is kept.
   - **0-cache-hit rule (your answer 1):** PRs #4-#8 all show 0 cache hits (fresh calls). #1-#3 came from the cache
     (unchanged frozen prompts since 5.6).
 - **Phase 7 MUST report counts with percentages (your note, 7.1).** The held-out set is small (10 bug PRs, 2

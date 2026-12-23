@@ -104,9 +104,17 @@ def world(monkeypatch, tmp_path):
 
     monkeypatch.setattr(run_eval, "open_servers", servers)
 
-    async def go(*labels, results=None):
+    w.sleeps = []
+
+    async def sleep(seconds):
+        w.sleeps.append(seconds)
+
+    monkeypatch.setattr(run_eval, "_sleep", sleep)
+
+    async def go(*labels, results=None, pause_seconds=0.0):
         results = results or {"stopped": None, "finished_at": None, "prs": []}
-        return await run_eval.run(load_settings(env_file=None), w.llm, "o/r", list(labels), results, w.path)
+        return await run_eval.run(load_settings(env_file=None), w.llm, "o/r", list(labels), results, w.path,
+                                  pause_seconds)
 
     w.go = go
     return w
@@ -197,6 +205,7 @@ async def test_an_error_is_recorded_and_the_run_goes_on(world):
 
     assert [(p["pr"], p["status"]) for p in results["prs"]] == [(1, "reviewed"), (4, "error")]
     assert results["prs"][1]["error"] == "RuntimeError: checkout exploded"
+    assert results["prs"][1]["error_kind"] == "reviewer" and results["prs"][0]["error_kind"] is None
     assert results["prs"][1]["final_findings"] == [] and results["stopped"] is None
 
 
@@ -206,7 +215,7 @@ async def test_a_rate_limit_stops_the_run_and_the_partial_results_are_saved(worl
 
     assert [p["pr"] for p in results["prs"]] == [1, 5]  # PR 2 was not tried
     assert results["stopped"].startswith("after PR #5: LLMError: groq rate limit reached (HTTP 429)")
-    assert results["finished_at"] is None
+    assert results["finished_at"] is None and results["prs"][1]["error_kind"] == "infrastructure"
     assert json.loads(world.path.read_text(encoding="utf-8")) == results
 
 
@@ -224,6 +233,42 @@ async def test_the_file_is_saved_after_every_pr(world, monkeypatch):
     await world.go(label(1), label(2))
 
     assert sizes[:2] == [1, 2] and world.servers_opened == 1  # the servers are started once per run
+
+
+@pytest.mark.anyio
+async def test_the_runner_pauses_only_after_a_pr_with_fresh_llm_calls(world):
+    await world.go(label(1), label(4), label(2), pause_seconds=60)  # PR 1: calls; PR 4: none (fails first); PR 2
+
+    assert world.sleeps == [60]  # before PR 4 only: not before the first PR, not after PR 4, not after the last
+
+
+@pytest.mark.anyio
+async def test_no_pause_by_default_in_run(world):
+    await world.go(label(1), label(2))
+
+    assert world.sleeps == []
+
+
+# --- error kinds (rule for all of Phase 7: only infrastructure failures may be re-run) ---------------------------
+
+PR4_ERROR = ("LLMError: groq refused the request (HTTP 400): Tool call validation failed: tool call validation "
+             "failed: parameters for tool read_code did not match schema: errors: [missing properties: "
+             "'start_line', 'end_line']")
+PR8_ERROR = "LLMError: groq rate limit reached (HTTP 429) after 2 retries; try again later"
+
+
+@pytest.mark.parametrize("error, kind", [
+    (PR8_ERROR, "infrastructure"),
+    ("LLMError: gemini is unavailable (HTTP 503) after 2 retries: high demand", "infrastructure"),
+    ("LLMError: groq did not answer within 60s (2 retries)", "infrastructure"),
+    ("LLMError: Could not reach groq (ConnectError)", "infrastructure"),
+    ("LLMError: groq rejected the API key (HTTP 401). Check GROQ_API_KEY in .env.", "infrastructure"),
+    (PR4_ERROR, "reviewer"),
+    ("LLMError: Unexpected reply from groq", "reviewer"),
+    ("RuntimeError: checkout exploded", "reviewer"),
+])
+def test_error_kind(error, kind):
+    assert run_eval.error_kind(error) == kind
 
 
 # --- prepare, resume and the freeze guard ------------------------------------------------------------------------
@@ -253,7 +298,7 @@ def test_prepare_starts_a_new_run_with_the_header(env):
     assert path.parent == run_eval.RESULTS_DIR and path.name.startswith("groq-")
     assert results["prompt_fingerprint"] == run_eval.FROZEN_SHA256 and results["cache"] is True
     assert (results["provider"], results["model"], results["max_agent_rounds"]) == ("groq", "openai/gpt-oss-120b", 8)
-    assert len(results["labels_sha256"]) == 64 and results["prs"] == []
+    assert len(results["labels_sha256"]) == 64 and results["prs"] == [] and results["notes"] == []
     assert llm.cache_dir is not None
 
 
@@ -268,16 +313,22 @@ def test_prepare_refuses_unknown_prs(env):
         run_eval.prepare(env, None, {1, 99}, None, cache=True)
 
 
-def test_resume_skips_reviewed_prs_and_retries_errors(env):
+def test_resume_retries_only_infrastructure_errors(env):
     *_, results, path = run_eval.prepare(env, None, None, None, cache=True)
-    results["prs"] = [{"pr": 1, "status": "reviewed"}, {"pr": 2, "status": "error"}]
-    results["stopped"] = "after PR #2: ..."
+    # saved before error kinds existed (like the first Groq run): no "error_kind", no "notes"
+    del results["notes"]
+    results["prs"] = [{"pr": 1, "status": "reviewed", "error": None},
+                      {"pr": 4, "status": "error", "error": PR4_ERROR},
+                      {"pr": 8, "status": "error", "error": PR8_ERROR}]
+    results["stopped"] = "after PR #8: ..."
     run_eval.save(results, path)
 
-    _, _, todo, resumed, same_path = run_eval.prepare(env, None, {1, 2, 3}, path, cache=True)
+    _, _, todo, resumed, same_path = run_eval.prepare(env, None, {1, 4, 8, 9}, path, cache=True)
 
-    assert same_path == path and [p.pr for p in todo] == [2, 3]
-    assert resumed["stopped"] is None and len(resumed["resumed_at"]) == 1
+    assert same_path == path and [p.pr for p in todo] == [8, 9]  # PR 4 is final, even when asked for
+    assert [p.get("error_kind") for p in resumed["prs"]] == [None, "reviewer", "infrastructure"]
+    assert run_eval.not_rerun(resumed) == [4]
+    assert resumed["stopped"] is None and len(resumed["resumed_at"]) == 1 and resumed["notes"] == []
 
 
 @pytest.mark.parametrize("key, value", [("provider", "gemini"), ("cache", False), ("labels_sha256", "x"),
@@ -289,6 +340,17 @@ def test_resume_refuses_a_different_run(env, key, value):
 
     with pytest.raises(run_eval.EvalError, match=f"Cannot resume .*{key} changed"):
         run_eval.prepare(env, None, None, path, cache=True)
+
+
+def test_pause_seconds_flag():
+    parser = run_eval.build_parser()
+
+    assert parser.parse_args([]).pause_seconds is None  # main picks the provider default
+    assert parser.parse_args(["--pause-seconds", "90"]).pause_seconds == 90
+    assert run_eval.DEFAULT_PAUSE_SECONDS == {"groq": 60.0, "gemini": 0.0}
+    for bad in ["-1", "601", "soon"]:
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--pause-seconds", bad])
 
 
 @pytest.mark.parametrize("text, numbers", [(None, None), ("4-15", set(range(4, 16))), ("1,3", {1, 3}),
