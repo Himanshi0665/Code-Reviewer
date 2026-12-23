@@ -11,12 +11,12 @@
 - **Done:** Sub-phase 5.3 (node: investigate)
 - **Done:** Sub-phase 5.4 (validate: code checks)
 - **Done:** Sub-phase 5.5 (validate: LLM check)
-- **In progress, Gemini runs pending:** Sub-phase 5.6 (wire into graph and CLI). Built and committed as part 1
-  (Groq verified); Gemini pacing added. Gemini's quota is used up until midnight Pacific time (about 1:30 PM IST);
-  the runs are done after that (see Open questions).
+- **Done:** Sub-phase 5.6 (wire into graph and CLI), verified on Groq. **Gemini full-review runs deferred:
+  blocked by provider overload (503 high demand) on 2026-12-22/23** (your decision; they must happen by Phase 7 at
+  the latest, see Open questions).
 - **Done:** Sub-phase 6.1 (approval node), started while 5.6's Gemini runs wait (your decision).
 - **Done:** Sub-phase 6.2 (edit option).
-- **Next:** finish 5.6 (Gemini runs), then Sub-phase 6.3 (publisher, dry run).
+- **Next:** Sub-phase 6.3 (publisher, dry run).
 
 ## Open questions
 - **6.3 MUST make LLM-written text safe to post (your note, 6.2).** Messages written by the LLM (influenced by
@@ -51,8 +51,19 @@
 - **ANSWERED in 5.6: `repo_dir` was removed from the first message.**
 - **ANSWERED in 5.6: the last round no longer offers only `report_findings`** (see Decisions 5.6). Tested live on
   Groq; it failed with "only report_findings" and works with all tools.
-- **5.6 (OPEN): the Gemini runs (PRs 1-3 and the `MAX_AGENT_ROUNDS=2` check) are still to do, on a fresh day's
-  quota (your decision).** First try on 2026-12-23: two 60 s timeouts, then HTTP 503 ("This model is currently
+- **DEFERRED (your decision, 5.6): the Gemini full-review runs (PRs 1-3 and the `MAX_AGENT_ROUNDS=2` check):
+  blocked by provider overload (503 high demand) on 2026-12-22/23. MUST be done by Phase 7 at the latest** (before
+  any Gemini eval run). Gemini itself is not untested: **its tool calling was verified live in 5.1** (the demo
+  tool call, including the thought signature sent back). What is not yet verified on Gemini is the full graph.
+  - **Fresh quota, 2026-12-23 (AI Studio showed 0/20):** two tries on PR #1, 5 minutes apart. Both times rounds
+    1-3 came from the cache (yesterday's replies) and round 4 failed: first two 60 s timeouts then 503; then one
+    timeout and two 503s, all "This model is currently experiencing high demand". Up to 6 requests used. Stopped
+    as agreed (repeated 503s). The pacing worked (it waited 8 s between retries).
+  - **Rounds matter for the 20/day limit (your note):** on PR #1 Gemini reached **investigate round 4** (rounds
+    1-3: `find_tests_for`, `read_code`, `read_code`, no report yet), while **Groq needed 1 call in 5.6** (2 in
+    5.3). At 4+ calls per PR (plus a judge call when there are LLM findings) Gemini's 20 per day covers only about
+    4 PRs a day, so plan Phase 7 Gemini runs (and the cache) around that.
+  - Earlier, 2026-12-22/23 first quota: first try on 2026-12-23: two 60 s timeouts, then HTTP 503 ("This model is currently
   experiencing high demand"). Second try (2 minutes later): rounds 1-3 worked after one timeout and two 503s, then
   round 4 got HTTP 429 three times. Cause: 5 requests within about 90 s, over Gemini's 5 requests/minute; the retry
   waits were 2 s and 4 s (Gemini sends no `Retry-After`), so retries could not get under a per-minute limit. About
@@ -842,7 +853,7 @@ What works now:
   uses strict mode in a fresh process).
 - **Not checked live:** a real Ctrl+C at the prompt (covered by a test that raises KeyboardInterrupt from `input`).
 
-## Sub-phase 5.6: Wire into graph and CLI (in progress: Gemini runs next)
+## Sub-phase 5.6: Wire into graph and CLI (done; Gemini full-review runs deferred)
 What works now:
 - Graph steps 1-5, `dropped_findings`, the CLI report (design under Decisions 5.6).
 - **Live on Groq** (`python -m reviewer review Himanshi0665/demo-repo N --debug`, 2026-12-23, new cache keys
@@ -858,7 +869,9 @@ What works now:
 - **Last-round check on Groq (PR #2, `MAX_AGENT_ROUNDS=2`):** with only `report_findings` on the last round ->
   HTTP 400 and the review stopped (root cause under Decisions 5.6). After option 1 -> round 1 `read_code`, round 2
   report, the finding kept, 2 calls.
-- **Gemini: not done yet** (see Open questions): overload (timeouts, 503) and 429 at 5 requests/minute. Pacing
+- **Gemini: full-review runs deferred** (your decision; blocked by 503 high demand on 2026-12-22/23, must be done
+  by Phase 7; tool calling verified live in 5.1; on PR #1 Gemini reached round 4 vs Groq's 1 call; see Open
+  questions). Overload (timeouts, 503) and 429 at 5 requests/minute. Pacing
   added (13 s gap, 30 s after a 429); tests: 4 new (Gemini requests 13 s apart, Groq not paced, cache hits not
   paced, the values) and 5 updated retry tests (a fake clock that moves when the fake sleep runs). Break-checks:
   no Gemini pacing; the last request never recorded; a 429 back to 2 s.
@@ -1985,9 +1998,8 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- Finish Sub-phase 5.6 after Gemini's quota resets (midnight Pacific, about 1:30 PM IST): `LLM_PROVIDER=gemini python
-  -m reviewer review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with
-  `MAX_AGENT_ROUNDS=2`; budget about 11 of 20 requests. **Since 6.1 the CLI asks for approval: answer `n`** (or pipe
-  `n`). Then mark 5.6 done and ask the Phase 5 interview questions.
-- Then Sub-phase 6.3: publisher (dry run): `publisher.py` formats a summary plus inline comments; with
+- By Phase 7 at the latest (deferred from 5.6): the Gemini full-review runs, `LLM_PROVIDER=gemini python -m reviewer
+  review Himanshi0665/demo-repo N --debug` for PRs 1-3, one at a time, then PR #2 with `MAX_AGENT_ROUNDS=2`; answer
+  `n` at the approval prompt; stop on repeated 503s or when the quota runs out.
+- Sub-phase 6.3: publisher (dry run): `publisher.py` formats a summary plus inline comments; with
   `PUBLISH_DRY_RUN=true` it only prints. Includes the 6.3 MUST on @mentions, links and markdown.
