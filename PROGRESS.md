@@ -33,6 +33,9 @@
   diagrams. "Done when: it renders on GitHub" is checked by you after pushing (the repo is private; the public API
   answers 404). **You confirmed: the diagrams render correctly on GitHub.**
 - **Done:** Sub-phase 8.2 (README), approved by you with three small changes; screenshot added.
+- **Done:** Sub-phase 8.3 (fresh setup test): no secret in the git history (2 scanners), a fresh clone works by
+  following the README, pip-audit clean. **Part C (checks after the repo becomes public) is listed in the 8.3
+  section, for you to run once you flip it.**
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1006,6 +1009,62 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 8.3: Fresh setup test (done)
+**Part A: secret scan of the whole git history (your addition 1), before you decide to make the repo public.**
+- **Scanned:** all 54 commits (`git rev-list --all` plus the reflog, incl. one unreachable local-only commit
+  `7e4e949` that was never pushed), the annotated tag `prompts-frozen`, 256 file versions over 119 distinct paths
+  (deleted files, both results JSON files, all test fixtures and the screenshot included).
+- **Scanner 1 (own script, outside the repo):** each of the 4 real secret values in `.env` (`GITHUB_READ_TOKEN`,
+  `GITHUB_WRITE_TOKEN`, `GROQ_API_KEY`, `GEMINI_API_KEY`) searched for literally in every file version and every
+  commit message: **0 matches each.** Pattern hits, all fakes: `github_pat_` 8, `gsk_` 12, `AIza` 4, all marked
+  `TESTONLY` in tests; a `key=value` pattern hit 3 times, 1 `TESTONLY` in `test_safety.py` and 2 false positives in
+  `PROJECT_SPEC.md` (an empty `GITHUB_READ_TOKEN=` matched across the line break into the next line's name). 0 hits
+  for `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, private-key blocks, `AKIA`, `xox`, `sk-` and `Bearer` tokens. No
+  secret-looking path (`.env`, `*.pem`, `id_rsa`, credentials files) was ever committed. The one image has no
+  text/EXIF metadata.
+- **Scanner 2 (your answer 1): gitleaks v8.30.1**, downloaded outside the project, checked against the release's
+  `checksums.txt` and the release API's sha256 digest. `gitleaks git --log-opts="--all ..." --redact`: **54 commits
+  scanned, ~1.33 MB, "no leaks found".**
+- **Result: no real secret anywhere in the history.** Nothing to rewrite.
+
+**Part B: fresh setup, following only the README (and `docs/github_server.md`, which the README links for the
+server).**
+- `git clone C:\dev\Code-Reviewer C:\dev\fresh-test\Code-Reviewer` (your answer 2; local because the repo is still
+  private). HEAD `3df70f9` (= `origin/main`) with the tag `prompts-frozen`.
+- Prerequisites: uv 0.13.14, git 2.51.0, Python 3.12.16 (installed by uv from `.python-version`).
+- **GitHub MCP server v2.4.1, downloaded fresh** with the doc's exact `curl` commands into a new folder:
+  `sha256sum -c` OK, sha256 equals the doc's `afd67ae0...c87c99`, binary reports `Version: 2.4.1`,
+  `Commit: f93e28a5...`. The path copied from your `.env` points to a byte-identical binary.
+- `uv sync` then `cp .env.example .env`. A script copied `GITHUB_READ_TOKEN`, `GROQ_API_KEY`,
+  `GITHUB_MCP_SERVER_PATH` and `ALLOWED_REPOS` from your `.env` without printing them (your answer 3); no write
+  token, `PUBLISH_DRY_RUN=true`. `git status` stayed clean (`.env` is ignored).
+- `uv run pytest -q`: **1080 passed** (84 s).
+- **Live dry run (your answer 4)**, `__pycache__` cleared first; Groq headers checked first (67 of 100 requests
+  left): `uv run python -m reviewer review Himanshi0665/demo-repo 1`, answered `n`: 1 finding (medium, bandit B608 at
+  `shop/catalog.py:55`, the same as the posted review), "Rejected: nothing was published.", 1 LLM call, 1,372
+  tokens, 7.9 s, exit 0. Then `--debug`: the same plus "Dropped (1): ... llm: duplicate of bandit B608", 0 calls (1
+  from the cache). No token pattern in stdout or stderr.
+- `uv run python -m evals.metrics evals/results/groq-20261223T103706Z.json` and `uv run python -m evals.compare
+  <120b file> <20b file>`: both exit 0; the compare tables equal the ones in `evals/RESULTS.md`.
+- **pip-audit 2.10.1** (latest on PyPI, 2026-06-10) via `uvx`, on `uv export --frozen` (the 70 locked
+  packages, `--no-deps --disable-pip`): **"No known vulnerabilities found".**
+- **Missing steps: none found.** Notes: the README doesn't mention `WORKSPACE_DIR`, `LLM_CACHE` or
+  `MAX_AGENT_ROUNDS`, but `.env.example`'s defaults work unchanged. `docs/github_server.md` step 3 (registering in
+  Claude Code) is not needed by the reviewer itself, which starts the binary from `GITHUB_MCP_SERVER_PATH`. No
+  README, docs or code change.
+- **Cleaned up:** `C:\dev\fresh-test` deleted completely (clone, fresh `.env`, workspace checkout, downloaded
+  server, outputs); the gitleaks download deleted too.
+
+**Part C: after you make the repo public (your addition 2), check:**
+1. An anonymous HTTPS clone (`git clone https://github.com/Himanshi0665/Code-Reviewer.git`, no credentials) works,
+   with the same HEAD and the tag `prompts-frozen` (`git ls-remote --tags`).
+2. The README on GitHub: the screenshot shows, both Mermaid diagrams render, relative links work
+   (`docs/...`, `evals/RESULTS.md`, `LICENSE`) incl. the anchors `RESULTS.md#results` and `#lessons`, and GitHub
+   detects the MIT license.
+3. The Security tab: no secret-scanning alerts (GitHub scans public repos' history).
+4. The demo PR #1 review link opens when logged out.
+5. If any of these fails, fix it in a small follow-up commit.
 
 ## Sub-phase 8.2: README (done; approved by you)
 - **`README.md`** (new, ~280 lines), in the spec's order plus your additions: summary; headline with counts,
