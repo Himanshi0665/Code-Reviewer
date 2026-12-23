@@ -20,8 +20,9 @@
 - **Done:** Sub-phase 6.4 (publisher, real): the review appears on demo PR #1.
 - **Done:** Sub-phase 6.5 (safety tests). **Phase 6 complete**; Phase 6 interview questions asked.
 - **Done:** Sub-phase 7.1 (full dataset): prompts frozen, then 12 new PRs (#4-#15) on GitHub and labeled.
-- **In progress:** Sub-phase 7.2 (eval runner). First Groq run stopped after PR #8 (rate limit); resume on a
-  fresh daily quota (see Open questions, 7.2). Before any Gemini eval run: the deferred 5.6 Gemini runs.
+- **Done:** Sub-phase 7.2 (eval runner): the full Groq run is complete (first run plus one resume, 2026-12-23),
+  `evals/results/groq-20261223T103706Z.json`, 13 of 15 PRs reviewed, #4 and #11 not reviewed (reviewer errors).
+  Before any Gemini eval run (7.4): the deferred 5.6 Gemini runs.
 - **Done:** Sub-phase 7.3 (metrics, offline), built while the 7.2 resume waits for Groq's quota (your decision).
   Tested on the partial results file; **the final numbers come after the 7.2 resume.**
 
@@ -111,8 +112,24 @@
     uncommitted run, PR #4 final and PR #8 re-run.
   - **PR #8's cache entries:** exactly 2 (16:09:57 round 1 `find_tests_for`, 16:10:07 round 2 `report_findings` on
     `shop/rates.py`); deleted before the resume so it runs fresh. PR #7's judge entry (16:09:44) is kept.
-  - **0-cache-hit rule (your answer 1):** PRs #4-#8 all show 0 cache hits (fresh calls). #1-#3 came from the cache
-    (unchanged frozen prompts since 5.6).
+  - **0-cache-hit rule (your answer 1): PASSED.** All 12 held-out PRs (#4-#15) show 0 cache hits (fresh calls
+    only): #4-#7 in the first run, #8-#15 in the resume. #1-#3 came from the cache (frozen prompts unchanged since
+    5.6).
+- **7.2, Groq quota check before the resume (2026-12-23, your request):** one uncached request ("Say OK", no
+  repository code, model `openai/gpt-oss-120b`, scratchpad script `groq_quota.py`) answered HTTP 200 with
+  `x-ratelimit-remaining-requests: 88`, `x-ratelimit-limit-requests: 100`, `x-ratelimit-reset-requests: 2h52m48s`.
+  **My estimate (about 27 left, from about 73 requests counted that day) was wrong:** Groq's daily request count does
+  not add up the way I counted (it appears to refill over a rolling window). Lesson: check the headers instead of
+  counting by hand.
+- **7.2, the resume (2026-12-23 12:43-12:51 UTC, commit `403d547`, clean tree):** PR #4 skipped (final), PR #8's two
+  cache entries deleted first, then #8-#15 with the 60 s pause: **26 HTTP attempts, no 429s.** 7 reviewed, 1 error.
+  The results file's `git_commit`/`git_dirty` describe the first run only (a resume does not change them); its
+  `notes` record both sittings.
+  - **PR #11: "not reviewed (error)", final.** Groq HTTP 400 "Tool call validation failed: attempted to call tool
+    'search' which was not in request.tools" (round 3). Root cause: the model called a tool it was never given (a
+    name it may know from its own training, not one of ours); Groq rejects the whole request, so investigate never
+    sees the call. Same family as PR #4 (a provider-side tool-call rejection). **Not re-run** (the reviewer's own
+    behavior). **For 7.5 and Future Work**, with PR #4: recover from provider-side tool-call rejections.
 - **Phase 7 MUST report counts with percentages (your note, 7.1).** The held-out set is small (10 bug PRs, 2
   clean), so every recall/precision figure must show the counts too, e.g. "8 of 10 (80%)". One finding moves a
   percentage by 10 points.

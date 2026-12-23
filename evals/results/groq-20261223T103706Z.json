@@ -1,0 +1,855 @@
+{
+ "format": 1,
+ "started_at": "2026-12-23T10:37:06Z",
+ "finished_at": "2026-12-23T12:51:04Z",
+ "resumed_at": [
+  "2026-12-23T12:43:02Z"
+ ],
+ "provider": "groq",
+ "model": "openai/gpt-oss-120b",
+ "cache": true,
+ "prompt_fingerprint": "b531768c707e416669228f4d2440502d731d885b27f67d9c4b4a407166d6d024",
+ "labels_sha256": "a002061942b0fa27a56de45363c17c9aa1f360129664ed0b316987d4f34a4ac3",
+ "repo": "Himanshi0665/demo-repo",
+ "max_agent_rounds": 8,
+ "git_commit": "4bfc7ab61b029af2bfd6107e04bec1b5352704ee",
+ "git_dirty": true,
+ "stopped": null,
+ "prs": [
+  {
+   "pr": 1,
+   "set": "tuned",
+   "status": "reviewed",
+   "error": null,
+   "label_head_sha": "f9a83a2",
+   "head_sha": "f9a83a2c88ab287eb1cb8a0e48f07b75d182da23",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/catalog.py",
+    "tests/test_catalog.py"
+   ],
+   "static_findings": [
+    {
+     "file": "shop/catalog.py",
+     "line": 55,
+     "category": "security",
+     "severity": "medium",
+     "message": "B608 hardcoded_sql_expressions: Possible SQL injection vector through string-based query construction.",
+     "evidence": "f\"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\"",
+     "source": "bandit",
+     "rule_id": "B608"
+    }
+   ],
+   "candidate_findings": [
+    {
+     "file": "shop/catalog.py",
+     "line": 55,
+     "category": "security",
+     "severity": "high",
+     "message": "The query embeds the user-provided `name` directly via f-string, creating an SQL injection risk; use a parameterized query instead.",
+     "evidence": "f\"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\"",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [
+    {
+     "finding": {
+      "file": "shop/catalog.py",
+      "line": 55,
+      "category": "security",
+      "severity": "high",
+      "message": "The query embeds the user-provided `name` directly via f-string, creating an SQL injection risk; use a parameterized query instead.",
+      "evidence": "f\"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\"",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "duplicate of bandit B608 at shop/catalog.py:55",
+     "stage": "code_check"
+    }
+   ],
+   "final_findings": [
+    {
+     "file": "shop/catalog.py",
+     "line": 55,
+     "category": "security",
+     "severity": "medium",
+     "message": "B608 hardcoded_sql_expressions: Possible SQL injection vector through string-based query construction.",
+     "evidence": "f\"SELECT sku, name, price_cents, stock FROM products WHERE name = '{name}'\"",
+     "source": "bandit",
+     "rule_id": "B608"
+    }
+   ],
+   "rounds": 1,
+   "no_report_after_last_round": false,
+   "llm_calls": 0,
+   "cache_hits": 1,
+   "tokens": 0,
+   "seconds": 3.8
+  },
+  {
+   "pr": 2,
+   "set": "tuned",
+   "status": "reviewed",
+   "error": null,
+   "label_head_sha": "33b14c5",
+   "head_sha": "33b14c55a640901e78336c8b2834f0f495b57ccf",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/orders.py",
+    "tests/test_orders.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/orders.py",
+     "line": 68,
+     "category": "error_handling",
+     "severity": "medium",
+     "message": "import_orders reads and parses each JSON file without catching parsing or I/O errors, so a malformed or unreadable file will raise an uncaught exception instead of a consistent OrderFileError.",
+     "evidence": "data = json.loads(path.read_text(encoding=\"utf-8\"))",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [],
+   "final_findings": [
+    {
+     "file": "shop/orders.py",
+     "line": 68,
+     "category": "error_handling",
+     "severity": "medium",
+     "message": "import_orders reads and parses each JSON file without catching parsing or I/O errors, so a malformed or unreadable file will raise an uncaught exception instead of a consistent OrderFileError.",
+     "evidence": "data = json.loads(path.read_text(encoding=\"utf-8\"))",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 3,
+   "no_report_after_last_round": false,
+   "llm_calls": 0,
+   "cache_hits": 4,
+   "tokens": 0,
+   "seconds": 4.1
+  },
+  {
+   "pr": 3,
+   "set": "tuned",
+   "status": "reviewed",
+   "error": null,
+   "label_head_sha": "95eec51",
+   "head_sha": "95eec51bb70b89971e10ed9750ecab9554dffb2e",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/pricing.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/pricing.py",
+     "line": 24,
+     "category": "missing_test",
+     "severity": "medium",
+     "message": "The new round_to_nickel function has no associated tests, risking undetected bugs in rounding logic.",
+     "evidence": "def round_to_nickel(cents: int) -> int:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [],
+   "final_findings": [
+    {
+     "file": "shop/pricing.py",
+     "line": 24,
+     "category": "missing_test",
+     "severity": "medium",
+     "message": "The new round_to_nickel function has no associated tests, risking undetected bugs in rounding logic.",
+     "evidence": "def round_to_nickel(cents: int) -> int:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 2,
+   "no_report_after_last_round": false,
+   "llm_calls": 0,
+   "cache_hits": 3,
+   "tokens": 0,
+   "seconds": 3.3
+  },
+  {
+   "pr": 4,
+   "set": "held_out",
+   "status": "error",
+   "error": "LLMError: groq refused the request (HTTP 400): Tool call validation failed: tool call validation failed: parameters for tool read_code did not match schema: errors: [missing properties: 'start_line', 'end_line']",
+   "label_head_sha": "df29520",
+   "head_sha": null,
+   "head_sha_matches": null,
+   "changed_files": [],
+   "static_findings": [],
+   "candidate_findings": [],
+   "dropped_findings": [],
+   "final_findings": [],
+   "rounds": 2,
+   "no_report_after_last_round": false,
+   "llm_calls": 3,
+   "cache_hits": 0,
+   "tokens": 2450,
+   "seconds": 7.0,
+   "error_kind": "reviewer"
+  },
+  {
+   "pr": 5,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "label_head_sha": "034cc7d",
+   "head_sha": "034cc7d5e2d3a42987779ba427b4012b002b867b",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/pricing.py",
+    "tests/test_pricing.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/pricing.py",
+     "line": 41,
+     "category": "bug",
+     "severity": "medium",
+     "message": "apply_coupon can return a negative price when coupon_cents exceeds price_cents, leading to invalid pricing.",
+     "evidence": "return price_cents - coupon_cents",
+     "source": "llm",
+     "rule_id": null
+    },
+    {
+     "file": "shop/pricing.py",
+     "line": 35,
+     "category": "missing_test",
+     "severity": "medium",
+     "message": "No test covers the case where coupon_cents is greater than price_cents, which may expose the bug of negative results.",
+     "evidence": "def apply_coupon(price_cents: int, coupon_cents: int) -> int:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [
+    {
+     "finding": {
+      "file": "shop/pricing.py",
+      "line": 35,
+      "category": "missing_test",
+      "severity": "medium",
+      "message": "No test covers the case where coupon_cents is greater than price_cents, which may expose the bug of negative results.",
+      "evidence": "def apply_coupon(price_cents: int, coupon_cents: int) -> int:",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "LLM check: has_tests is true, so missing_test finding should be rejected",
+     "stage": "llm_check"
+    }
+   ],
+   "final_findings": [
+    {
+     "file": "shop/pricing.py",
+     "line": 41,
+     "category": "bug",
+     "severity": "medium",
+     "message": "apply_coupon can return a negative price when coupon_cents exceeds price_cents, leading to invalid pricing.",
+     "evidence": "return price_cents - coupon_cents",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 3,
+   "no_report_after_last_round": false,
+   "llm_calls": 4,
+   "cache_hits": 0,
+   "tokens": 4710,
+   "seconds": 7.6
+  },
+  {
+   "pr": 6,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "label_head_sha": "0f1d5e2",
+   "head_sha": "0f1d5e2c4fa957f7e69f486625aeb325b290cab5",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/orders.py",
+    "tests/test_orders.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/orders.py",
+     "line": 50,
+     "category": "bug",
+     "severity": "medium",
+     "message": "Uses unit_price_cents instead of quantity to determine bulk discount, causing incorrect discount calculation for most orders.",
+     "evidence": "percent = bulk_discount_percent(line.unit_price_cents)",
+     "source": "llm",
+     "rule_id": null
+    },
+    {
+     "file": "shop/orders.py",
+     "line": 46,
+     "category": "missing_test",
+     "severity": "low",
+     "message": "No test verifies that bulk discounts are applied when quantity thresholds are met, so the bug may go unnoticed.",
+     "evidence": "def order_total_with_bulk_discount(order: Order) -> int:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [
+    {
+     "finding": {
+      "file": "shop/orders.py",
+      "line": 46,
+      "category": "missing_test",
+      "severity": "low",
+      "message": "No test verifies that bulk discounts are applied when quantity thresholds are met, so the bug may go unnoticed.",
+      "evidence": "def order_total_with_bulk_discount(order: Order) -> int:",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "LLM check: has_tests is true, so missing_test finding is not applicable",
+     "stage": "llm_check"
+    },
+    {
+     "finding": {
+      "file": "shop/orders.py",
+      "line": 50,
+      "category": "bug",
+      "severity": "medium",
+      "message": "Uses unit_price_cents instead of quantity to determine bulk discount, causing incorrect discount calculation for most orders.",
+      "evidence": "percent = bulk_discount_percent(line.unit_price_cents)",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "LLM check: bug claim relies on unseen bulk_discount_percent implementation; cannot prove error",
+     "stage": "llm_check"
+    }
+   ],
+   "final_findings": [],
+   "rounds": 5,
+   "no_report_after_last_round": false,
+   "llm_calls": 11,
+   "cache_hits": 0,
+   "tokens": 13049,
+   "seconds": 84.2
+  },
+  {
+   "pr": 7,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "label_head_sha": "edef7a2",
+   "head_sha": "edef7a2b68edd4f89337978e4f4dae081f69ed7a",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/rates.py",
+    "tests/test_rates.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 45,
+     "category": "bug",
+     "severity": "high",
+     "message": "convert_to_base multiplies by rate instead of dividing, so it does not perform the inverse conversion and returns incorrect amounts for rates other than 1.",
+     "evidence": "return round(amount_cents * rate)",
+     "source": "llm",
+     "rule_id": null
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 41,
+     "category": "missing_test",
+     "severity": "medium",
+     "message": "There is no test that verifies convert_to_base with a non\u2011unit rate, so the incorrect implementation is not caught.",
+     "evidence": "def convert_to_base(amount_cents: int, rate: float) -> int:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [
+    {
+     "finding": {
+      "file": "shop/rates.py",
+      "line": 41,
+      "category": "missing_test",
+      "severity": "medium",
+      "message": "There is no test that verifies convert_to_base with a non\u2011unit rate, so the incorrect implementation is not caught.",
+      "evidence": "def convert_to_base(amount_cents: int, rate: float) -> int:",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "LLM check: Category missing_test requires has_tests false, but has_tests is true",
+     "stage": "llm_check"
+    }
+   ],
+   "final_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 45,
+     "category": "bug",
+     "severity": "high",
+     "message": "convert_to_base multiplies by rate instead of dividing, so it does not perform the inverse conversion and returns incorrect amounts for rates other than 1.",
+     "evidence": "return round(amount_cents * rate)",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 3,
+   "no_report_after_last_round": false,
+   "llm_calls": 9,
+   "cache_hits": 0,
+   "tokens": 6077,
+   "seconds": 45.9
+  },
+  {
+   "pr": 8,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "error_kind": null,
+   "label_head_sha": "76b1fd0",
+   "head_sha": "76b1fd03b065ad51ce72c28f962897ca776c1721",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/rates.py",
+    "tests/test_rates.py"
+   ],
+   "static_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 5,
+     "category": "security",
+     "severity": "low",
+     "message": "B403 blacklist: Consider possible security implications associated with pickle module.",
+     "evidence": "import pickle",
+     "source": "bandit",
+     "rule_id": "B403"
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 52,
+     "category": "security",
+     "severity": "medium",
+     "message": "B301 blacklist: Pickle and modules that wrap it can be unsafe when used to deserialize untrusted data, possible security issue.",
+     "evidence": "return pickle.loads(path.read_bytes())",
+     "source": "bandit",
+     "rule_id": "B301"
+    }
+   ],
+   "candidate_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 52,
+     "category": "security",
+     "severity": "high",
+     "message": "Unpickling data from a file without validation can execute arbitrary code if the file is maliciously crafted.",
+     "evidence": "return pickle.loads(path.read_bytes())",
+     "source": "llm",
+     "rule_id": null
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 52,
+     "category": "error_handling",
+     "severity": "medium",
+     "message": "Corrupted or tampered cache files cause pickle.loads to raise an exception, which is not caught, leading to a crash.",
+     "evidence": "return pickle.loads(path.read_bytes())",
+     "source": "llm",
+     "rule_id": null
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 48,
+     "category": "missing_test",
+     "severity": "low",
+     "message": "There is no test verifying the function's behavior when the cache file is present but contains invalid or malicious pickle data.",
+     "evidence": "def load_rates_cache(path: Path) -> dict[str, float]:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [
+    {
+     "finding": {
+      "file": "shop/rates.py",
+      "line": 52,
+      "category": "security",
+      "severity": "high",
+      "message": "Unpickling data from a file without validation can execute arbitrary code if the file is maliciously crafted.",
+      "evidence": "return pickle.loads(path.read_bytes())",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "duplicate of bandit B301 at shop/rates.py:52",
+     "stage": "code_check"
+    },
+    {
+     "finding": {
+      "file": "shop/rates.py",
+      "line": 48,
+      "category": "missing_test",
+      "severity": "low",
+      "message": "There is no test verifying the function's behavior when the cache file is present but contains invalid or malicious pickle data.",
+      "evidence": "def load_rates_cache(path: Path) -> dict[str, float]:",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "LLM check: has_tests is true, so missing test finding is not applicable.",
+     "stage": "llm_check"
+    }
+   ],
+   "final_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 5,
+     "category": "security",
+     "severity": "low",
+     "message": "B403 blacklist: Consider possible security implications associated with pickle module.",
+     "evidence": "import pickle",
+     "source": "bandit",
+     "rule_id": "B403"
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 52,
+     "category": "security",
+     "severity": "medium",
+     "message": "B301 blacklist: Pickle and modules that wrap it can be unsafe when used to deserialize untrusted data, possible security issue.",
+     "evidence": "return pickle.loads(path.read_bytes())",
+     "source": "bandit",
+     "rule_id": "B301"
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 52,
+     "category": "error_handling",
+     "severity": "medium",
+     "message": "Corrupted or tampered cache files cause pickle.loads to raise an exception, which is not caught, leading to a crash.",
+     "evidence": "return pickle.loads(path.read_bytes())",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 2,
+   "no_report_after_last_round": false,
+   "llm_calls": 3,
+   "cache_hits": 0,
+   "tokens": 4401,
+   "seconds": 7.2
+  },
+  {
+   "pr": 9,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "error_kind": null,
+   "label_head_sha": "0155b5c",
+   "head_sha": "0155b5ca5fd90db05552bb6336e076926c317b3a",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/orders.py",
+    "tests/test_orders.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/orders.py",
+     "line": 66,
+     "category": "security",
+     "severity": "medium",
+     "message": "The filename is concatenated to the folder path without validation, allowing path traversal (e.g., \"../evil.json\") to write files outside the intended directory.",
+     "evidence": "path = folder / filename",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [],
+   "final_findings": [
+    {
+     "file": "shop/orders.py",
+     "line": 66,
+     "category": "security",
+     "severity": "medium",
+     "message": "The filename is concatenated to the folder path without validation, allowing path traversal (e.g., \"../evil.json\") to write files outside the intended directory.",
+     "evidence": "path = folder / filename",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 2,
+   "no_report_after_last_round": false,
+   "llm_calls": 3,
+   "cache_hits": 0,
+   "tokens": 4241,
+   "seconds": 8.1
+  },
+  {
+   "pr": 10,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "error_kind": null,
+   "label_head_sha": "ace8e31",
+   "head_sha": "ace8e310b1ced42e887f07643b92050c6c934245",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/rates.py",
+    "tests/test_rates.py"
+   ],
+   "static_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 48,
+     "category": "security",
+     "severity": "low",
+     "message": "B112 try_except_continue: Try, Except, Continue detected.",
+     "evidence": "except Exception:",
+     "source": "bandit",
+     "rule_id": "B112"
+    }
+   ],
+   "candidate_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 48,
+     "category": "error_handling",
+     "severity": "medium",
+     "message": "Catches all exceptions and silently continues, hiding errors and potentially returning incomplete rate data.",
+     "evidence": "except Exception:",
+     "source": "llm",
+     "rule_id": null
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 41,
+     "category": "missing_test",
+     "severity": "low",
+     "message": "No test covers the case where fetch_rate raises an exception, so the silent error handling is unverified.",
+     "evidence": "def fetch_rates(currencies: list[str], host: str = RATES_HOST,",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [
+    {
+     "finding": {
+      "file": "shop/rates.py",
+      "line": 41,
+      "category": "missing_test",
+      "severity": "low",
+      "message": "No test covers the case where fetch_rate raises an exception, so the silent error handling is unverified.",
+      "evidence": "def fetch_rates(currencies: list[str], host: str = RATES_HOST,",
+      "source": "llm",
+      "rule_id": null
+     },
+     "reason": "LLM check: has_tests is true, so missing_test finding is not applicable.",
+     "stage": "llm_check"
+    }
+   ],
+   "final_findings": [
+    {
+     "file": "shop/rates.py",
+     "line": 48,
+     "category": "security",
+     "severity": "low",
+     "message": "B112 try_except_continue: Try, Except, Continue detected.",
+     "evidence": "except Exception:",
+     "source": "bandit",
+     "rule_id": "B112"
+    },
+    {
+     "file": "shop/rates.py",
+     "line": 48,
+     "category": "error_handling",
+     "severity": "medium",
+     "message": "Catches all exceptions and silently continues, hiding errors and potentially returning incomplete rate data.",
+     "evidence": "except Exception:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 3,
+   "no_report_after_last_round": false,
+   "llm_calls": 4,
+   "cache_hits": 0,
+   "tokens": 5470,
+   "seconds": 8.1
+  },
+  {
+   "pr": 11,
+   "set": "held_out",
+   "status": "error",
+   "error": "LLMError: groq refused the request (HTTP 400): Tool call validation failed: tool call validation failed: attempted to call tool 'search' which was not in request.tools",
+   "error_kind": "reviewer",
+   "label_head_sha": "b2c47df",
+   "head_sha": null,
+   "head_sha_matches": null,
+   "changed_files": [],
+   "static_findings": [],
+   "candidate_findings": [],
+   "dropped_findings": [],
+   "final_findings": [],
+   "rounds": 2,
+   "no_report_after_last_round": false,
+   "llm_calls": 3,
+   "cache_hits": 0,
+   "tokens": 2117,
+   "seconds": 8.5
+  },
+  {
+   "pr": 12,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "error_kind": null,
+   "label_head_sha": "396dae8",
+   "head_sha": "396dae8f14579482b5067889945d2b771a4368ae",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/catalog.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/catalog.py",
+     "line": 74,
+     "category": "missing_test",
+     "severity": "low",
+     "message": "The new total_stock_value function has no associated tests, risking undetected regressions.",
+     "evidence": "def total_stock_value(conn: sqlite3.Connection) -> int:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [],
+   "final_findings": [
+    {
+     "file": "shop/catalog.py",
+     "line": 74,
+     "category": "missing_test",
+     "severity": "low",
+     "message": "The new total_stock_value function has no associated tests, risking undetected regressions.",
+     "evidence": "def total_stock_value(conn: sqlite3.Connection) -> int:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 3,
+   "no_report_after_last_round": false,
+   "llm_calls": 4,
+   "cache_hits": 0,
+   "tokens": 4311,
+   "seconds": 7.5
+  },
+  {
+   "pr": 13,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "error_kind": null,
+   "label_head_sha": "b89bb74",
+   "head_sha": "b89bb744cb4b96aac38c4a0dcfb6ba9dcd199a84",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/orders.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [
+    {
+     "file": "shop/orders.py",
+     "line": 64,
+     "category": "missing_test",
+     "severity": "medium",
+     "message": "No tests exercise the new remove_line function, so its behavior (including error raising) is unverified.",
+     "evidence": "def remove_line(order: Order, sku: str) -> None:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "dropped_findings": [],
+   "final_findings": [
+    {
+     "file": "shop/orders.py",
+     "line": 64,
+     "category": "missing_test",
+     "severity": "medium",
+     "message": "No tests exercise the new remove_line function, so its behavior (including error raising) is unverified.",
+     "evidence": "def remove_line(order: Order, sku: str) -> None:",
+     "source": "llm",
+     "rule_id": null
+    }
+   ],
+   "rounds": 4,
+   "no_report_after_last_round": false,
+   "llm_calls": 5,
+   "cache_hits": 0,
+   "tokens": 6852,
+   "seconds": 7.9
+  },
+  {
+   "pr": 14,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "error_kind": null,
+   "label_head_sha": "56547b0",
+   "head_sha": "56547b06b22023b86af02682211ca5757198d105",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/pricing.py",
+    "tests/test_pricing.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [],
+   "dropped_findings": [],
+   "final_findings": [],
+   "rounds": 1,
+   "no_report_after_last_round": false,
+   "llm_calls": 1,
+   "cache_hits": 0,
+   "tokens": 1329,
+   "seconds": 5.5
+  },
+  {
+   "pr": 15,
+   "set": "held_out",
+   "status": "reviewed",
+   "error": null,
+   "error_kind": null,
+   "label_head_sha": "7a6b4e9",
+   "head_sha": "7a6b4e93b8f877fe5b3da404c804bb45b53e7129",
+   "head_sha_matches": true,
+   "changed_files": [
+    "shop/catalog.py",
+    "tests/test_catalog.py"
+   ],
+   "static_findings": [],
+   "candidate_findings": [],
+   "dropped_findings": [],
+   "final_findings": [],
+   "rounds": 3,
+   "no_report_after_last_round": false,
+   "llm_calls": 3,
+   "cache_hits": 0,
+   "tokens": 5747,
+   "seconds": 7.9
+  }
+ ],
+ "notes": [
+  "PRs #1-#8 ran with the runner uncommitted (git_commit 4bfc7ab, git_dirty true). The code that ran was committed unchanged right after as 51cc56e (7.2, part 1); --pause-seconds and error kinds came in the next commit.",
+  "PR #4: not reviewed (error), final. Failed from the reviewer's own behavior (the model's malformed read_code tool call, rejected by Groq with HTTP 400), so it is never re-run (rule for all of Phase 7).",
+  "PR #8: failed from infrastructure (Groq 8K tokens/minute, HTTP 429), so it is re-run on resume.",
+  "Resume 2026-12-23T12:43:02Z ran at commit 403d547 with a clean working tree (only evals/results untracked); git_commit and git_dirty above describe the first run only (a resume does not change them). PR #4 was not re-run; PR #8's two cache entries were deleted first, so it ran fresh. 26 HTTP attempts, no 429s.",
+  "PR #11: not reviewed (error), final. Failed from the reviewer's own behavior: the model called a tool named 'search' that was not in the request's tools, and Groq rejected the request (HTTP 400). Never re-run (rule for all of Phase 7).",
+  "Cache rule: all 12 held-out PRs (#4-#15) show 0 cache hits (fresh calls only)."
+ ]
+}
