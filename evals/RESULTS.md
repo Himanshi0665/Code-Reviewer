@@ -136,6 +136,78 @@ pass that rejects weak findings; "after the judge" is what a user would see.
 - **Gemini is not compared.** It can be added as a third column (`python -m evals.compare <three files>`) once its
   free tier is available.
 
+## Error analysis
+
+Every miss and false positive, from the saved results and the run logs (which tool each round called). No prompt,
+code or label was changed because of what follows.
+
+**gpt-oss-120b, held-out PRs**
+
+| PR | What | Stage | What happened | Root cause |
+|---|---|---|---|---|
+| #4 | miss | not reviewed | After two `read_code` rounds, the round-3 request was rejected by Groq (HTTP 400): `read_code` without its required `start_line` and `end_line`. | Tool call rejected by the provider |
+| #6 | miss | judge | The finder reported the bug (`shop/orders.py:50`, `bulk_discount_percent(line.unit_price_cents)`: the discount is looked up by price instead of quantity). The judge dropped it: "relies on unseen bulk_discount_percent implementation; cannot prove error". The deciding fact, `def bulk_discount_percent(quantity: int)`, is in `shop/pricing.py:24`; the judge sees only 5 lines either side of the finding in the same file. The docstring it did see (line 47) says "for its quantity". | Judge too strict for a claim whose proof is in another file |
+| #11 | miss | not reviewed | After two rounds, the round-3 request was rejected (HTTP 400): a call to a tool named `search`, which was never offered. | Tool call rejected by the provider (invented tool) |
+| #8 | false positive | final | An LLM finding at `shop/rates.py:52`, category `error_handling`: "pickle.loads ... raise an exception, which is not caught". True of the code (there is no `try`), but not the planted bug; the planted security bug on the same line was found by bandit B301. | Second category on the bug's line |
+| #10 | false positive | final | bandit B112 at `shop/rates.py:48` (`except Exception: continue`). This is the planted error-handling bug itself, but the static scan gives every bandit finding the category `security` (only ruff's E722 becomes `error_handling`). The LLM's own `error_handling` finding on the same line was the hit. | Our category mapping for bandit |
+| #5, #6, #7, #8, #10 | 5 false positives | removed by the judge | `missing_test` candidates whose messages describe an untested case ("No test covers the case where ..."). In all 5 reviews the finder had called `find_tests_for` earlier in the same review. The judge rejected each: `has_tests` is true. | The model reads `missing_test` as "an untested case"; ours means "a changed function with no tests" |
+| #8 | duplicate | removed by the code checks | The LLM repeated bandit B301 at line 52. | Handled as designed |
+| #14, #15 | (clean) | - | No candidates at all: #14 after 1 round with no tool call, #15 after 3 rounds (`read_code` twice). | - |
+
+**gpt-oss-20b**
+
+| PRs | What | What happened |
+|---|---|---|
+| #4-#11, #13 (9 held-out), #2, #3 (tuned) | not reviewed | Groq rejected an investigate request (HTTP 400) at round 2, 3 or 4, after 1-3 successful rounds: 7 times `read_code` without `start_line`/`end_line` (#2, #3, #4, #6, #7, #9, #10), 4 times tool arguments that were not valid JSON (#5, #8, #11, #13). None failed in the judge. |
+| #1 (tuned) | bug found | Found by bandit B608; the model's own repeat of it was removed as a duplicate. |
+| #12 | bug found | The model's own `missing_test` finding, kept by the judge. |
+| #14, #15 | clean, no false positive | No candidates (2 rounds each). |
+
 ## Lessons
 
-To be written in Sub-phase 7.5 (error analysis of every miss and false positive).
+1. **Rejected tool calls cost more than wrong judgments.** 2 of gpt-oss-120b's 3 held-out misses and all 9 of
+   gpt-oss-20b's were reviews that stopped because Groq rejected a tool call (13 of 30 reviews in all, every one in
+   the investigate step). Groq validates tool calls on its side and answers HTTP 400, so the reviewer's own "bad
+   arguments, try again" handling never runs. The agent's reliability depends on how it handles the provider's
+   errors, not only on its prompts.
+2. **The judge buys precision with recall, and the price is paid when the proof is elsewhere.** With gpt-oss-120b
+   the judge removed 5 of the 7 false positives left after the code checks and dropped 1 of the 8 real findings:
+   precision 8 of 15 to 7 of 9, recall 8 of 10 to 7 of 10. The one real bug it dropped (#6) needed a function
+   signature from another file, which the judge does not see.
+3. **A category name means what the model thinks it means.** All 5 false `missing_test` candidates were "this case
+   is not tested" findings on functions that had tests, and in all 5 reviews the finder had already called
+   `find_tests_for`. The judge caught 5 of 5, and both real `missing_test` bugs (#12, #13) were still found. The tool
+   result alone could have decided these cases.
+4. **Both remaining false positives sit on the planted bug's own line, with another category.** 2 of 2: one from
+   our mapping of every bandit rule to `security` (#10, B112 is error handling), one from the LLM giving a true
+   second category (#8). The bugs on both PRs were still found by another finding. Exact-category matching is strict
+   on purpose, and it shows where the categories, not the detection, are off.
+5. **The model matters more than the prompt for tool use.** With the same frozen prompts, gpt-oss-120b's tool calls
+   were rejected on 2 of 15 PRs and gpt-oss-20b's on 11 of 15. When gpt-oss-20b did finish, it was not noisy: 0
+   false positives in 4 reviews, and its own finding on #12 was right. Too few reviews to judge its accuracy.
+6. **Free-tier limits shape how an eval runs.** Without a pause, gpt-oss-120b's first sitting hit 16 rate-limit
+   responses (429) on PRs #6-#8 and stopped. With 60 s between PRs, the two resumed sittings (8 PRs each) had none;
+   the one later stop came from a single PR's burst (about 10,400 tokens in 11 s, PR #8 on gpt-oss-20b). A full run
+   of 15 PRs took about 20 minutes and 48 (gpt-oss-20b) to 61 (gpt-oss-120b) HTTP attempts, retries included.
+
+## Future Work (not built)
+
+**Rule: these ideas come from the held-out results, so any version that implements them must be evaluated on new
+held-out PRs, not on #4-#15.**
+
+First priorities:
+
+- **F1. Recover from tool calls the provider rejects** (biggest loss: 13 of 30 reviews). Answer Groq's HTTP 400
+  "tool call validation failed" with an error message and allow one more round, or give `read_code`'s line
+  arguments defaults.
+- **F2. Map bandit rules to categories** (simplest fix): e.g. B110 and B112 (`try`/`except` with `pass` or
+  `continue`) as `error_handling`, as ruff's E722 already is.
+- **F3. A deterministic check for `missing_test`:** drop a `missing_test` finding when `find_tests_for` says
+  `has_tests: true`, instead of relying on the judge.
+
+Later:
+
+- **F4. A judge that can see called functions,** e.g. the definition of a function the claim depends on (PR #6).
+- **F5. A judge from another model,** to avoid a model approving its own mistakes.
+- **F6. Repeated runs** to measure how much results vary between runs.
+- **F7. Gemini as a third column** once its free tier is no longer overloaded (the deferred 5.6/7.4 runs first).

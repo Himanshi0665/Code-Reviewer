@@ -26,7 +26,9 @@
 - **Done:** Sub-phase 7.3 (metrics, offline), built while the 7.2 resume waits for Groq's quota (your decision).
   Tested on the partial results file; **the final numbers come after the 7.2 resume.**
 - **Done:** Sub-phase 7.4 (compare models): Groq gpt-oss-120b vs gpt-oss-20b (D7 changed), tables in
-  `evals/RESULTS.md`, checked against `evals.compare` by a test. Next: 7.5 (error analysis, lessons in RESULTS.md).
+  `evals/RESULTS.md`, checked against `evals.compare` by a test.
+- **Done:** Sub-phase 7.5 (error analysis): every miss and false positive analyzed, 6 lessons and Future Work F1-F7
+  in `evals/RESULTS.md`. **Phase 7 complete**; Phase 7 interview questions asked. Next: Phase 8 (documentation).
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1000,6 +1002,42 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 7.5: Error analysis (done)
+- **Read-only analysis:** the committed results JSON, the run logs (`$TEMP/eval72*.err`, `eval74_20b*.err`: which
+  tool each round called) and the demo-repo branches read statically with `git show` (nothing run, D15). Throwaway
+  scripts in the scratchpad. **No prompt, code, label or results file changed.**
+- **`evals/RESULTS.md`:** new sections "Error analysis" (one row per miss and false positive, both models, with
+  stage and root cause), "Lessons" (6, each with counts from the evidence) and "Future Work (not built)". The
+  generated tables are untouched; `tests/test_results_md.py` still passes.
+- **Findings (held-out):**
+  - gpt-oss-120b's 3 misses: #4 and #11 rejected tool calls (round 3: missing `read_code` lines; an invented tool
+    `search`); #6 dropped by the judge, whose proof (`def bulk_discount_percent(quantity: int)`,
+    `shop/pricing.py:24`) is in another file the judge does not see (it sees 5 lines either side in the same file;
+    the docstring it saw at line 47 says "for its quantity").
+  - Its 2 final false positives are both on the planted bug's line with another category: #10 bandit B112 is the
+    planted error-handling bug, but static_scan maps every bandit rule to `security`; #8 the LLM's true but
+    unplanted `error_handling` note on `pickle.loads`.
+  - The judge removed 5 of 7 false positives (all `missing_test` "this case is not tested" findings on tested
+    functions; in all 5 reviews the finder had already called `find_tests_for`) and 1 of 8 real findings (#6).
+  - gpt-oss-20b: 11 of 15 reviews stopped on rejected tool calls (round 2-4, never in the judge); 0 false positives
+    in its 4 finished reviews.
+  - Clean PRs: 0 candidates in 4 of 4 reviews (#14 on 120b after 1 round with no tool call).
+- **Lessons (6):** rejected tool calls cost more than wrong judgments (13 of 30 reviews); the judge buys precision
+  with recall; a category name means what the model thinks; both false positives sit on the bug's line with another
+  category; the model matters more than the prompt for tool use; free-tier limits shape the run (16 x 429 without
+  a pause, 0 in the two sittings with it). **Dropped draft lesson** (evidence did not support it): "the code checks
+  and the judge kept the clean PRs quiet": the finder proposed nothing on any clean PR, so the checks played no
+  part.
+- **Future Work (your additions), for the README in Phase 8:** **rule: these ideas come from the held-out results, so
+  any version that implements them must be evaluated on new held-out PRs, not on #4-#15.** First priorities: **F1**
+  recover from provider-rejected tool calls (biggest loss), **F2** map bandit rules to categories, e.g. B110/B112 as
+  `error_handling` (simplest fix), **F3** a deterministic `missing_test` check from `find_tests_for`'s `has_tests`.
+  Later: **F4** a judge that can see called functions, **F5** a judge from another model, **F6** repeated runs to
+  measure variance, **F7** Gemini as a third column when its free tier is no longer overloaded (the deferred 5.6/7.4
+  runs first).
+- **Counts corrected while writing** (checked against the data): the first 429s came at PR #6 (not #4); a full
+  run took 48 (20b) to 61 (120b) HTTP attempts.
 
 ## Sub-phase 7.4: Compare models (done)
 - **D7 changed** (see Decisions): Groq `openai/gpt-oss-120b` (the 7.2 run) vs Groq `openai/gpt-oss-20b`; Gemini
