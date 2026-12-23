@@ -22,6 +22,8 @@
 - **Done:** Sub-phase 7.1 (full dataset): prompts frozen, then 12 new PRs (#4-#15) on GitHub and labeled.
 - **In progress:** Sub-phase 7.2 (eval runner). First Groq run stopped after PR #8 (rate limit); resume on a
   fresh daily quota (see Open questions, 7.2). Before any Gemini eval run: the deferred 5.6 Gemini runs.
+- **Done:** Sub-phase 7.3 (metrics, offline), built while the 7.2 resume waits for Groq's quota (your decision).
+  Tested on the partial results file; **the final numbers come after the 7.2 resume.**
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -210,7 +212,9 @@
 - **ANSWERED in 4.6: the multi-line `ConfigError`, and the repeated `ALLOWED_REPOS` value** (see Decisions 4.6).
 - **ANSWERED in 4.5: how the clients reach the nodes, and the workspace before the analysis server** (see
   Decisions 4.5).
-- **7.3: do correct low-severity lint findings that are not in `labels.yaml` count as false positives?** (from
+- **ANSWERED in 7.3: correct low-severity lint findings not in `labels.yaml` are false positives** (your answer
+  1, see Sub-phase 7.3). Only labeled `also_acceptable` entries are neutral; static false positives are listed on
+  their own line. The original question, for the record: (from
   4.4; first real case in 7.1: bandit B403 on `import pickle` in PR #8, labeled `also_acceptable`) static_scan reports every ruff issue on a changed line (e.g. an unused import added by a PR). It can be
   correct and still not be a planted bug. 7.3 must decide whether such findings count against precision, or are
   treated like `also_acceptable` entries (neither a hit nor a false positive). Note: `rule_id` and
@@ -951,6 +955,53 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 7.3: Metrics, offline (done; final numbers after the 7.2 resume)
+- **`evals/metrics.py`** (new): `python -m evals.metrics evals/results/<file>.json` prints a markdown report. No LLM
+  calls, no network. No prompt, reviewer code or label changed.
+- **Matching rule (spec):** same file, line within +-3 (new-file side), same category; severity and source do not
+  matter. **One-to-one (your answer 3, the strict rule):** the findings are taken in their saved order; the first
+  finding matching an open bug is a hit (the nearest line if several bugs match); an extra finding matching a bug
+  already hit is a **duplicate and counts as a false positive** (the number of duplicates is shown). A finding
+  matching an `also_acceptable` entry is neutral, even when it also matches a bug already hit, and any number of
+  findings may match one acceptable entry; an unreported acceptable entry is not a miss (rule from 3.4).
+  **Lint (your answer 1):** any other unmatched finding, lint included, is a false positive.
+- **Report** (held-out first as the headline, tuned separately, **no combined figure**, your answer 4):
+  - recall, recall on reviewed PRs, precision, false positives and duplicates at **three stages**: raw (static +
+    LLM candidates), after the code checks (the final findings plus those the judge dropped), after the judge;
+  - per category after the judge: recall by the bug's category, precision by the finding's;
+  - **errored PRs (your answer 2):** listed as "not reviewed (<kind> error)"; their bugs count as missed in Recall,
+    "Recall on reviewed PRs" leaves them out. Old files without `error_kind` are classified by the message, as
+    `--resume` does (`run_eval.error_kind`);
+  - static false positives and acceptable findings on their own lines; clean PRs with no false positives;
+  - **what the judge changed** (each judge drop, judged against the labels at the stage it saw: TRUE finding
+    dropped, false positive removed, duplicate removed); near misses (right place, other category; for 7.5);
+  - cost per PR, averaged over reviewed PRs and over fresh ones (0 cache hits): **requests** = investigate rounds
+    + 1 judge call when an LLM finding passed the code checks (exact: validate calls the judge only then), **HTTP
+    attempts (fresh)** = `llm_calls` with 429 retries, cache hits, tokens (fresh), seconds (with rate-limit waits);
+  - a per-PR table; counts with every percentage ("2 of 3 (67%)", "0 of 0 (n/a)").
+- **Guards:** refuses a results file made with other labels (`labels_sha256`), an unknown format, or PRs not in
+  `labels.yaml`; flags PRs not run yet (left out of every number, "partial results"), a changed head SHA, prompts
+  that are not the frozen ones, and a stopped run. Judge reasons and error texts pass through `safe()` and are cut
+  to 120 characters.
+- **Tests:** `tests/test_metrics.py`, 33 tests (the +-3 boundary, file and category, one-to-one and duplicates,
+  nearest bug, acceptable entries, near misses, the three stages, requests, ratios, scores per category, errored
+  PRs, the judge changes, safe reasons, loading guards, the report's order and flags, the CLI). **16 break-checks,
+  all caught** (one helper restore failed on a word that also appears in "passed"; that line was restored by its
+  exact context, the affected checks were re-run, and the report was compared byte for byte with the one before).
+  Full suite 1063 passed; ruff clean; bandit no issues in `evals/`.
+- **Checked on the partial file (`groq-20261223T103706Z.json`, PRs #1-#8; NOT final):** requests match the saved
+  counters exactly where they can be compared: cache hits on #1-#3 (1, 4, 3) and HTTP attempts on #5 (4, no 429s);
+  #6 and #7 show 6 and 4 requests for 11 and 9 attempts (429 retries). Held-out so far, after the judge: recall
+  2 of 5 (40%) with #4 and #8 not reviewed, 2 of 3 (67%) on reviewed PRs, precision 2 of 2 (100%); before the judge
+  recall 3 of 5 and precision 3 of 6. Tuned: 3 of 3 at every stage after the code checks.
+- **Observations for 7.5 only (your instruction: no prompt, code or label change because of them):**
+  - **PR #6: the judge dropped the planted bug** (`shop/orders.py:50`, reason "bug claim relies on unseen
+    bulk_discount_percent implementation"). The finder had it.
+  - **The judge removed 3 false `missing_test` candidates** (#5 :35, #6 :46, #7 :41), each "has_tests is true".
+  - **PR #1: the code checks removed the LLM's repeat of bandit B608** (a duplicate at the raw stage).
+- **Known limitation of the matching:** greedy, not optimal. A finding matching two bugs takes the nearest; a
+  later finding could then miss. Every labeled PR has at most one planted bug, so it cannot happen on this set.
 
 ## Sub-phase 7.1: Full dataset (done)
 What works now:
