@@ -5,6 +5,7 @@ import re
 
 import pytest
 
+from reviewer import cli
 from reviewer.ci import (
     MAX_FILE_BYTES,
     NO_FINDINGS,
@@ -13,9 +14,11 @@ from reviewer.ci import (
     SUMMARY_FILE,
     PreparedFileError,
     PreparedReview,
+    check_environment,
     clear_outputs,
     format_summary,
     read_prepared,
+    required_reviewer_count,
     write_prepared,
 )
 from reviewer.publisher import build_review, plain
@@ -138,3 +141,58 @@ def test_summary_without_findings():
 def test_summary_without_python_files():
     summary = format_summary(state(findings=(), files=()), None, STATS)
     assert NO_PYTHON_FILES in summary and "To be posted" not in summary
+
+
+# --- the approval gate (9.2): check-environment ---------------------------------------------------------------------
+
+# The rule shapes GitHub's "Get an environment" returns (seen on public repos, e.g. astral-sh/ruff, 2026-12-25).
+REVIEWER = {"type": "User", "reviewer": {"login": "Himanshi0665", "id": 1}}
+PROTECTED = {"name": "code-review", "can_admins_bypass": False, "protection_rules": [
+    {"id": 1, "node_id": "x", "type": "required_reviewers", "prevent_self_review": False, "reviewers": [REVIEWER]},
+    {"id": 2, "node_id": "y", "type": "branch_policy"}]}
+CREATED_BY_A_RUN = {"name": "code-review", "can_admins_bypass": True, "protection_rules": [],
+                    "deployment_branch_policy": None}
+
+
+@pytest.mark.parametrize("environment, count", [
+    (PROTECTED, 1),
+    (CREATED_BY_A_RUN, 0),
+    ({"name": "code-review", "protection_rules": [{"type": "wait_timer", "wait_timer": 5}]}, 0),
+    ({"name": "code-review", "protection_rules": [{"type": "required_reviewers", "reviewers": []}]}, 0),
+    ({"name": "code-review", "protection_rules": [{"type": "required_reviewers", "reviewers": [REVIEWER, REVIEWER]}]}, 2),
+    ({"message": "Not Found"}, 0),
+    ({"protection_rules": "not a list"}, 0),
+    ([], 0),
+])
+def test_required_reviewer_count(environment, count):
+    assert required_reviewer_count(environment) == count
+
+
+def write_env(tmp_path, data):
+    path = tmp_path / "environment.json"
+    path.write_text(json.dumps(data) if not isinstance(data, str) else data, encoding="utf-8")
+    return path
+
+
+def test_check_environment_passes_with_a_reviewer(tmp_path):
+    report = check_environment(write_env(tmp_path, PROTECTED))
+    assert report == "Environment code-review: 1 required reviewer(s); administrators can bypass: no."
+
+
+@pytest.mark.parametrize("data", [CREATED_BY_A_RUN, {"message": "Not Found"}, "not json", []])
+def test_check_environment_fails_without_a_reviewer(tmp_path, data):
+    with pytest.raises(PreparedFileError, match="nothing was posted|not JSON"):
+        check_environment(write_env(tmp_path, data))
+
+
+def test_check_environment_missing_file(tmp_path):
+    with pytest.raises(PreparedFileError, match="Cannot read"):
+        check_environment(tmp_path / "environment.json")
+
+
+def test_check_environment_command(tmp_path, capsys):
+    assert cli.main(["check-environment", str(write_env(tmp_path, PROTECTED))]) == 0
+    assert "1 required reviewer(s)" in capsys.readouterr().out
+    assert cli.main(["check-environment", str(write_env(tmp_path, CREATED_BY_A_RUN))]) == 1
+    err = capsys.readouterr().err.strip()
+    assert err.startswith("Error: Environment code-review has no required reviewers") and "\n" not in err

@@ -47,6 +47,7 @@
   plus a concurrency group per PR; public repos only; fork PRs covered by the README and the YAML test only; I write
   the demo-repo files, you push; artifacts kept 7 days, and the README says summaries and artifacts are public.
 - **Done:** Sub-phase 9.1 (non-interactive mode): `prepare` and `post`.
+- **In progress:** Sub-phase 9.2 (reusable workflow): built and tested offline; **the live test on demo-repo is next** (you push, then approve once and reject once).
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1020,6 +1021,48 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 9.2: Reusable workflow, tested on demo-repo (built; live test pending)
+- **Docs checked (2026-12-25, rule 0.3):** reusable workflows (ref may be a SHA, tag or branch; secrets declared under
+  `on.workflow_call.secrets`; "permissions ... can be only downgraded"; the `github` context is the caller's; the job
+  that calls cannot use `environment`). **The called workflow's own SHA exists:** `job.workflow_sha` and
+  `job.workflow_repository` ("the workflow file that defines the current job"), with GitHub's own example of a
+  reusable workflow checking out its own code with them (contexts.md in github/docs, read from its source). So **no
+  `reviewer-ref` input**: pinning `@<sha>` or `@v1` also fixes the reviewer code that runs. Environments: required
+  reviewers only on public repos for Free/Pro/Team; "If a job is rejected, the workflow will fail"; a missing
+  environment is **created with no protection rules** (so a job would run without approval, hence the check below);
+  branch rules match `GITHUB_REF` (`refs/pull/N/merge` for PRs). Concurrency: pending runs in the group are canceled,
+  running ones with `cancel-in-progress`. Artifacts: upload-artifact v7 `retention-days` 1-90, download-artifact v8
+  downloads from the same run with no extra permission. Permissions (GitHub's `server-to-server-permissions.json`):
+  list check runs = Checks read; get PR / files = Pull requests read; create review = Pull requests write; **get an
+  environment = Actions read**. Forks: "secrets are not passed to the runner" (except GITHUB_TOKEN).
+- **Dependency check (your request):** in a fresh clone, `uv sync --locked --no-dev` installs everything the reviewer
+  and the analysis server import (httpx, langgraph, mcp, pydantic, pydantic-settings) plus bandit 1.9.4 and ruff
+  0.17.7 (both run as `sys.executable -m`); only pytest is a dev dependency.
+- **Built:** `.github/workflows/review.yml` (`workflow_call`, secret `GROQ_API_KEY`):
+  - `prepare` (contents/pull-requests/checks: read; skips fork PRs): the reviewer's own code fetched by plain git
+    **without a token** at `job.workflow_sha`; setup-uv (uv 0.13.14, no cache); `uv sync --locked --no-dev`; GitHub's
+    MCP server v2.4.1 Linux binary, sha256 `0cfa5ad5...2c17` checked before unpacking; `prepare` with
+    `ALLOWED_REPOS` = this repo, `PUBLISH_DRY_RUN=true`, `LLM_CACHE=false`; `summary.md` to the job summary;
+    `review.json` as artifact `proposed-review` (7 days).
+  - `publish` (needs prepare, only with a review; environment `code-review`; **actions: read** + pull-requests:
+    write): same code fetch; **checks the environment first** (`curl -f` of "Get an environment", then `python -m
+    reviewer check-environment`: exit 1 unless a `required_reviewers` rule names a reviewer, so nothing is posted
+    without approval); downloads the artifact; `post` with `PUBLISH_DRY_RUN=false` and the job's token.
+  - Workflow-level `permissions: {}`; concurrency group `code-reviewer-<repo>-pr-<n>`, `cancel-in-progress: true`;
+    every action pinned by commit SHA (setup-uv v10.4.2, upload-artifact v7.0.2, download-artifact v8.0.2); no
+    `${{ }}` inside any `run:` script (values only through `env:`).
+- **Added beyond the plan (needed for the approved environment check):** `required_reviewer_count()` and
+  `check_environment()` in `reviewer/ci.py`, and the `check-environment` command in `reviewer/cli.py`, so the check
+  is plain, tested Python instead of an untested jq line (jq is not installed here).
+- **Tests:** `tests/test_workflow.py` (27 tests on the parsed YAML), 13 new tests in `tests/test_ci.py`. Break-checks:
+  10 mutations of `review.yml` (dry run off in prepare, an expression in a script, an action by tag, write in
+  prepare, no environment, the check after the post, retention 30, fork PRs allowed, cache on, a
+  `pull_request_target` trigger), each failed the tests; the file was restored byte for byte. Full suite: 1154
+  passed, 0 skipped; ruff clean.
+- **For 9.3 (README):** the caller must grant `actions: read` (for the environment check) besides `contents: read`,
+  `pull-requests: write` and `checks: read`; teams must create `code-review` with a required reviewer before the
+  first run (otherwise the check fails the publish job).
 
 ## Sub-phase 9.1: Non-interactive mode (done)
 - **Built:** two new commands; the `review` command, the graph, the nodes, the prompts and the publisher are
@@ -2699,7 +2742,7 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- **Sub-phase 9.2** (reusable workflow, tested on demo-repo), after your go-ahead.
+- **Sub-phase 9.2 live test** on demo-repo (push order in the 9.2 report), then 9.3 after your go-ahead.
 
 Phases 0-8 are complete. Left for you, outside the sub-phases:
 - Record the 2-minute demo with `docs/demo_script.md` (one practice run by hand first, in Git Bash).

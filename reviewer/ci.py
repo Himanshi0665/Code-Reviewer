@@ -13,7 +13,9 @@ Files in the output folder of `prepare`:
 Text from the PR (the title) is escaped with publisher.plain(), like everything else that reaches GitHub (D14).
 """
 
+import json
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -101,3 +103,45 @@ def write_summary(out_dir: Path, text: str) -> Path:
     path = out_dir / SUMMARY_FILE
     _write(path, text)
     return path
+
+
+# --- the approval gate (9.2) ----------------------------------------------------------------------------------------
+# GitHub creates a missing environment with no protection rules, and then a job that uses it runs without anyone's
+# approval. So the publish job first reads its environment ("Get an environment", REST API, needs actions: read) and
+# stops unless a required-reviewers rule names at least one reviewer. Rule shape (seen on public repos):
+# {"type": "required_reviewers", "prevent_self_review": ..., "reviewers": [{"type": "User", "reviewer": {...}}]}.
+
+def required_reviewer_count(environment: Any) -> int:
+    """How many reviewers the environment's required-reviewers rules name (0 if none or not an environment)."""
+    if not isinstance(environment, dict):
+        return 0
+    rules = environment.get("protection_rules")
+    if not isinstance(rules, list):
+        return 0
+    return sum(len(rule["reviewers"]) for rule in rules
+               if isinstance(rule, dict) and rule.get("type") == "required_reviewers"
+               and isinstance(rule.get("reviewers"), list))
+
+
+def check_environment(path: Path) -> str:
+    """Read GitHub's reply for the environment from `path`. Returns a one-line report, or raises PreparedFileError
+    when the environment requires no reviewer (then nothing may be posted)."""
+    try:
+        size = path.stat().st_size
+        if size > MAX_FILE_BYTES:
+            raise PreparedFileError(f"The environment file {path.name} is too large ({size} bytes).")
+        environment = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        raise PreparedFileError(f"Cannot read the environment file {path.name}.") from None
+    except ValueError:
+        raise PreparedFileError(f"The environment file {path.name} is not JSON.") from None
+    name = environment.get("name") if isinstance(environment, dict) else None
+    shown = name if isinstance(name, str) and name else "(unnamed)"
+    count = required_reviewer_count(environment)
+    if count < 1:
+        raise PreparedFileError(f"Environment {shown} has no required reviewers, so the review would be posted "
+                                "without approval. Add a required reviewer to it (Settings, Environments): nothing "
+                                "was posted.")
+    bypass = environment.get("can_admins_bypass")
+    return (f"Environment {shown}: {count} required reviewer(s); administrators can bypass: "
+            f"{'yes' if bypass else 'no' if bypass is False else 'unknown'}.")

@@ -27,6 +27,8 @@ Non-interactive mode (9.1, for the GitHub Action; see reviewer.ci):
   should see before approving it (DIR/summary.md), then answers "rejected": prepare never posts.
 - `python -m reviewer post <review.json>` checks the file and ALLOWED_REPOS, then posts exactly that review. It is a
   dry run (printed only) unless PUBLISH_DRY_RUN=false, which also needs GITHUB_WRITE_TOKEN.
+- `python -m reviewer check-environment <file>` (9.2): reads GitHub's reply for the Action's approval environment and
+  fails (exit 1) unless it has a required-reviewers rule, so the Action never posts without a person's approval.
 """
 
 import argparse
@@ -43,6 +45,7 @@ from pydantic import ValidationError
 from reviewer.ci import (
     PreparedFileError,
     PreparedReview,
+    check_environment,
     clear_outputs,
     format_summary,
     read_prepared,
@@ -246,6 +249,9 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--out", required=True, type=Path, help="folder for review.json and summary.md")
     post = commands.add_parser("post", help="post a review saved by prepare (a dry run unless PUBLISH_DRY_RUN=false)")
     post.add_argument("file", type=Path, help="the review.json written by prepare")
+    check = commands.add_parser("check-environment",
+                                help="fail unless a GitHub environment (its API reply, saved to a file) requires a reviewer")
+    check.add_argument("file", type=Path, help="GitHub's reply to GET /repos/{owner}/{repo}/environments/{name}")
     return parser
 
 
@@ -256,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
         return _prepare(args, parser)
     if args.command == "post":
         return _post(args)
+    if args.command == "check-environment":
+        return _check_environment(args)
     return _review(args, parser)
 
 
@@ -371,4 +379,15 @@ def _post(args: argparse.Namespace) -> int:
         print(INTERRUPTED, file=sys.stderr)
         return INTERRUPTED_EXIT_CODE
     print(f"Published: {safe(posted.url)}")
+    return 0
+
+
+def _check_environment(args: argparse.Namespace) -> int:
+    """The Action's approval gate (9.2): exit 1 unless the environment requires a reviewer."""
+    try:
+        report = check_environment(args.file)
+    except PreparedFileError as exc:
+        print(f"Error: {safe(str(exc))}", file=sys.stderr)
+        return 1
+    print(safe(report))
     return 0

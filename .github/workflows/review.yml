@@ -1,0 +1,175 @@
+# Reusable workflow: an agentic code review of a pull request, posted only after a person approves it (Phase 9).
+# Call it from a workflow triggered by pull_request (never pull_request_target). See the README.
+#
+# Job prepare runs the reviewer with a read-only token and saves the proposed review (job summary + artifact).
+# Job publish waits for a required reviewer in the environment "code-review", checks that the environment really
+# requires one, and then posts exactly the saved review as one COMMENT review. The PR's code is never run here:
+# the reviewer clones it into a workspace and only analyzes it (bandit, ruff, Python ast, the LLM).
+name: Code review
+
+on:
+  workflow_call:
+    secrets:
+      GROQ_API_KEY:
+        description: Groq API key for the LLM
+        required: true
+
+permissions: {}
+
+# One review per PR at a time: a new push cancels the older run, also while it waits for approval.
+# The group has its own prefix, so it never matches a concurrency group of the calling workflow.
+concurrency:
+  group: code-reviewer-${{ github.repository }}-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.14"
+  GITHUB_MCP_SERVER_VERSION: "2.4.1"
+  GITHUB_MCP_SERVER_SHA256: "0cfa5ad51b4351c33d4f8ffd81a7216a08dc30833af578d25d5df1bb8c662c17"  # Linux_x86_64
+
+jobs:
+  prepare:
+    name: Prepare the review (nothing is posted)
+    # PRs from forks get no secrets and a read-only token: skipped.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      has_review: ${{ steps.review.outputs.has_review }}
+    steps:
+      - name: Get the reviewer's own code (this workflow's commit; the PR's code is never checked out here)
+        env:
+          REVIEWER_REPO: ${{ job.workflow_repository }}
+          REVIEWER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test -n "$REVIEWER_REPO" && test -n "$REVIEWER_SHA"
+          git init --quiet reviewer
+          git -C reviewer fetch --quiet --depth 1 --no-recurse-submodules "https://github.com/$REVIEWER_REPO" "$REVIEWER_SHA"
+          git -C reviewer checkout --quiet --detach FETCH_HEAD
+          echo "Reviewer: $REVIEWER_REPO at $(git -C reviewer rev-parse HEAD)"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+          working-directory: reviewer
+
+      - name: Install the reviewer (locked dependencies)
+        working-directory: reviewer
+        run: uv sync --locked --no-dev
+
+      - name: Download GitHub's MCP server (pinned version, sha256 checked)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/github-mcp-server"
+          asset="github-mcp-server_Linux_x86_64.tar.gz"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 -o "$dir/$asset" \
+            "https://github.com/github/github-mcp-server/releases/download/v$GITHUB_MCP_SERVER_VERSION/$asset"
+          echo "$GITHUB_MCP_SERVER_SHA256  $dir/$asset" | sha256sum -c -
+          tar -xzf "$dir/$asset" -C "$dir" github-mcp-server
+          "$dir/github-mcp-server" --version
+          echo "GITHUB_MCP_SERVER_PATH=$dir/github-mcp-server" >> "$GITHUB_ENV"
+
+      - name: Review the pull request (static analysis and the LLM; nothing is posted)
+        id: review
+        working-directory: reviewer
+        env:
+          GITHUB_READ_TOKEN: ${{ github.token }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ALLOWED_REPOS: ${{ github.repository }}
+          LLM_PROVIDER: groq
+          LLM_CACHE: "false"
+          PUBLISH_DRY_RUN: "true"
+          WORKSPACE_DIR: ${{ runner.temp }}/review-workspace
+          OUT_DIR: ${{ runner.temp }}/review-out
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync python -m reviewer prepare "$REPO" "$PR_NUMBER" --out "$OUT_DIR"
+          if [ -f "$OUT_DIR/review.json" ]; then
+            echo "has_review=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_review=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Show the proposed review in the job summary
+        run: cat "$RUNNER_TEMP/review-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the proposed review for the publish job
+        if: steps.review.outputs.has_review == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proposed-review
+          path: ${{ runner.temp }}/review-out/review.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Post the approved review
+    needs: prepare
+    if: needs.prepare.outputs.has_review == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: code-review  # required reviewers: this job waits until a person approves
+    permissions:
+      actions: read  # only to read the environment's protection rules (Get an environment)
+      pull-requests: write
+    steps:
+      - name: Get the reviewer's own code (this workflow's commit)
+        env:
+          REVIEWER_REPO: ${{ job.workflow_repository }}
+          REVIEWER_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test -n "$REVIEWER_REPO" && test -n "$REVIEWER_SHA"
+          git init --quiet reviewer
+          git -C reviewer fetch --quiet --depth 1 --no-recurse-submodules "https://github.com/$REVIEWER_REPO" "$REVIEWER_SHA"
+          git -C reviewer checkout --quiet --detach FETCH_HEAD
+          echo "Reviewer: $REVIEWER_REPO at $(git -C reviewer rev-parse HEAD)"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+          working-directory: reviewer
+
+      - name: Install the reviewer (locked dependencies)
+        working-directory: reviewer
+        run: uv sync --locked --no-dev
+
+      # GitHub creates a missing environment with no rules, and then this job would run without approval.
+      - name: Check that the code-review environment requires a reviewer (before anything is posted)
+        working-directory: reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 3 -o "$RUNNER_TEMP/environment.json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "https://api.github.com/repos/$REPO/environments/code-review"
+          uv run --no-sync python -m reviewer check-environment "$RUNNER_TEMP/environment.json"
+
+      - name: Get the review from the prepare job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proposed-review
+          path: ${{ runner.temp }}/review-in
+
+      - name: Post exactly the approved review (one COMMENT review)
+        working-directory: reviewer
+        env:
+          PUBLISH_DRY_RUN: "false"
+          GITHUB_WRITE_TOKEN: ${{ github.token }}
+          ALLOWED_REPOS: ${{ github.repository }}
+          REVIEW_FILE: ${{ runner.temp }}/review-in/review.json
+        run: uv run --no-sync python -m reviewer post "$REVIEW_FILE"
