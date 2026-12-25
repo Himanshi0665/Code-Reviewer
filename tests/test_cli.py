@@ -2,20 +2,23 @@
 `input` is replaced too: answers come from a list."""
 
 import itertools
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
-from reviewer import cli
+from reviewer import cli, publisher
+from reviewer.ci import REVIEW_FILE, SUMMARY_FILE, PreparedReview, read_prepared
 from reviewer.config import ConfigError
 from reviewer.llm import LLMError
 from reviewer.mcp_clients import MCPConnectionError, MCPToolError
 from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError, GitHubAuthError, PRNotFoundError
 from reviewer.nodes.static_scan import StaticScanError
-from reviewer.publisher import build_review, format_dry_run
+from reviewer.publisher import build_review, format_dry_run, review_payload
 from reviewer.state import DroppedFinding, Finding, PostedReview, PRInfo, PRRef
 
 PR1 = PRRef(owner="Himanshi0665", repo="demo-repo", number=1)
@@ -555,3 +558,161 @@ def test_numbers_in_the_report_match_the_dialog(capsys):
 
     out = capsys.readouterr().out
     assert out.index("[1] shop/orders.py:3") < out.index("[2] shop/catalog.py:55") < out.index("[3] shop/orders.py:9")
+
+
+# --- 9.1: prepare and post (non-interactive mode) -------------------------------------------------------------------
+
+POSTED_URL = "https://github.com/Himanshi0665/demo-repo/pull/1#pullrequestreview-9"
+WRITE_TOKEN = "github_pat_TESTONLY_cli_prepare_0123456789abcdef"
+
+
+@pytest.fixture
+def github(monkeypatch):
+    """GitHub for post: every request the publisher makes is recorded and answered 200; real network fails."""
+    requests = []
+
+    def answer(request):
+        requests.append(request)
+        return httpx.Response(200, json={"id": 9, "html_url": POSTED_URL})
+
+    real_client = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(answer)
+        return real_client(*args, **kwargs)
+
+    async def no_network(self, request):
+        raise AssertionError(f"real network access: {request.method} {request.url}")
+
+    monkeypatch.setattr(publisher.httpx, "AsyncClient", client)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", no_network)
+    return requests
+
+
+def inline_state():
+    state = final_state([B608])
+    state["changed_lines"] = {"shop/catalog.py": [55]}
+    return state
+
+
+def prepare(tmp_path, *extra):
+    return cli.main(["prepare", "Himanshi0665/demo-repo", "1", "--out", str(tmp_path / "out"), *extra])
+
+
+def test_prepare_saves_the_review_and_never_asks_or_posts(env, capsys, tmp_path):
+    env.result["state"] = inline_state()
+    env.result["posted"] = PostedReview(id=1, url=POSTED_URL)  # the fake would "post" only after an approval
+    assert prepare(tmp_path) == 0
+    out = capsys.readouterr().out
+    assert env.prompts == []  # nobody was asked
+    assert "Published" not in out and "Saved the review to" in out
+    saved = read_prepared(tmp_path / "out" / REVIEW_FILE)
+    assert saved == PreparedReview(pr=PR1, head_sha=SHA, review=build_review(inline_state()))
+    summary = (tmp_path / "out" / SUMMARY_FILE).read_text(encoding="utf-8")
+    assert saved.review.body in summary and saved.review.comments[0].body in summary
+    assert "LLM groq" in summary and "3 call(s) (+2 from cache)" in out
+
+
+def test_prepare_answers_rejected(env, tmp_path, monkeypatch):
+    seen = []
+
+    async def run_review(settings, pr, llm, ask):
+        state = inline_state()
+        seen.append(ask(state))
+        return {**state, "approval": seen[-1]}
+
+    monkeypatch.setattr(cli, "run_review", run_review)
+    assert prepare(tmp_path) == 0
+    assert seen == ["rejected"]
+
+
+@pytest.mark.parametrize("state", [final_state([]), final_state([], files=())], ids=["no findings", "no .py files"])
+def test_prepare_without_a_review_writes_no_review_file_and_deletes_an_old_one(env, capsys, tmp_path, state):
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / REVIEW_FILE).write_text("an old review", encoding="utf-8")
+    env.result["state"] = state
+    assert prepare(tmp_path) == 0
+    assert not (tmp_path / "out" / REVIEW_FILE).exists()
+    assert (tmp_path / "out" / SUMMARY_FILE).exists()
+    assert cli.PREPARED_NOTHING in capsys.readouterr().out
+
+
+def test_prepare_refuses_a_repo_not_allowed_before_anything_starts(env, capsys, tmp_path):
+    assert cli.main(["prepare", "someone/else", "1", "--out", str(tmp_path / "out")]) == 1
+    assert env.calls == []
+    assert "not in ALLOWED_REPOS" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_prepare_needs_out(env):
+    with pytest.raises(SystemExit) as info:
+        cli.main(["prepare", "Himanshi0665/demo-repo", "1"])
+    assert info.value.code == 2
+
+
+def test_prepare_error_is_one_line(env, capsys, tmp_path):
+    env.result["error"] = FetchPRError("PR not found")
+    assert prepare(tmp_path) == 1
+    assert capsys.readouterr().err.strip() == "Error: PR not found"
+
+
+def saved_review(env, tmp_path):
+    env.result["state"] = inline_state()
+    assert prepare(tmp_path) == 0
+    return tmp_path / "out" / REVIEW_FILE
+
+
+def test_post_dry_run_prints_and_never_calls_github(env, capsys, tmp_path, github):
+    path = saved_review(env, tmp_path)
+    capsys.readouterr()
+    assert cli.main(["post", str(path)]) == 0  # PUBLISH_DRY_RUN is not set: the default (true)
+    out = capsys.readouterr().out
+    assert github == []
+    review = read_prepared(path).review
+    assert safe_text(format_dry_run(review)) in out and cli.POST_DRY_RUN in out
+
+
+def safe_text(text):
+    return cli.safe(text, keep_newlines=True)
+
+
+def test_post_sends_exactly_the_review_shown_in_the_summary(env, capsys, tmp_path, github, monkeypatch):
+    path = saved_review(env, tmp_path)
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+    monkeypatch.setenv("GITHUB_WRITE_TOKEN", WRITE_TOKEN)
+    assert cli.main(["post", str(path)]) == 0
+    (request,) = github
+    sent = json.loads(request.content)
+    assert sent == review_payload(read_prepared(path).review, SHA)
+    assert request.url.path == "/repos/Himanshi0665/demo-repo/pulls/1/reviews"
+    summary = (tmp_path / "out" / SUMMARY_FILE).read_text(encoding="utf-8")
+    assert sent["body"] in summary
+    assert all(comment["body"] in summary for comment in sent["comments"])
+    assert f"Published: {POSTED_URL}" in capsys.readouterr().out
+
+
+def test_post_real_needs_the_write_token(env, capsys, tmp_path, github, monkeypatch):
+    path = saved_review(env, tmp_path)
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+    assert cli.main(["post", str(path)]) == 1
+    assert github == []
+    assert "GITHUB_WRITE_TOKEN" in capsys.readouterr().err
+
+
+def test_post_refuses_a_repo_not_allowed(env, capsys, tmp_path, github, monkeypatch):
+    path = saved_review(env, tmp_path)
+    monkeypatch.setenv("PUBLISH_DRY_RUN", "false")
+    monkeypatch.setenv("GITHUB_WRITE_TOKEN", WRITE_TOKEN)
+    monkeypatch.setenv("ALLOWED_REPOS", "Himanshi0665/other-repo")
+    assert cli.main(["post", str(path)]) == 1
+    assert github == []
+    assert "not in ALLOWED_REPOS" in capsys.readouterr().err
+
+
+def test_post_bad_file_is_one_line(env, capsys, tmp_path, github):
+    bad = tmp_path / REVIEW_FILE
+    bad.write_text("{}", encoding="utf-8")
+    assert cli.main(["post", str(bad)]) == 1
+    err = capsys.readouterr().err.strip()
+    assert err.startswith("Error: The review file review.json is not valid") and "\n" not in err
+    assert github == []

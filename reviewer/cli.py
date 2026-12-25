@@ -20,6 +20,13 @@ comment), through safe(), so the zero-width spaces that stop @mentions show as \
 
 Real publishing (6.4, PUBLISH_DRY_RUN=false): GITHUB_WRITE_TOKEN is required before any server starts, the prompt
 says "Post this review to GitHub? [y/n/e]", and after posting the CLI prints "Published: <link>".
+
+Non-interactive mode (9.1, for the GitHub Action; see reviewer.ci):
+- `python -m reviewer prepare <owner/repo> <pr> --out DIR` runs the same graph, with the same checks before it
+  starts. Where `review` asks y/n/e, it saves the review that would be posted (DIR/review.json) and what a person
+  should see before approving it (DIR/summary.md), then answers "rejected": prepare never posts.
+- `python -m reviewer post <review.json>` checks the file and ALLOWED_REPOS, then posts exactly that review. It is a
+  dry run (printed only) unless PUBLISH_DRY_RUN=false, which also needs GITHUB_WRITE_TOKEN.
 """
 
 import argparse
@@ -27,11 +34,21 @@ import asyncio
 import re
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from time import monotonic
 from typing import Any
 
 from pydantic import ValidationError
 
+from reviewer.ci import (
+    PreparedFileError,
+    PreparedReview,
+    clear_outputs,
+    format_summary,
+    read_prepared,
+    write_prepared,
+    write_summary,
+)
 from reviewer.config import ConfigError, Settings, load_settings
 from reviewer.graph import run_review
 from reviewer.llm import LLM, LLMError, create_llm
@@ -41,14 +58,14 @@ from reviewer.nodes.approval import PublishError
 from reviewer.nodes.checkout import CheckoutError
 from reviewer.nodes.fetch_pr import FetchPRError
 from reviewer.nodes.static_scan import StaticScanError
-from reviewer.publisher import format_dry_run, is_allowed
-from reviewer.state import Approval, Finding, PRRef, ReviewState
+from reviewer.publisher import build_review, format_dry_run, is_allowed, post_review
+from reviewer.state import Approval, Finding, PRRef, Review, ReviewState
 from reviewer.text import safe
 
 # Errors with a clean, safe message of our own: printed as one line, exit code 1. Clearer wording per case
 # comes in 4.6. Anything else is a bug and keeps its traceback.
 KNOWN_ERRORS = (ConfigError, MCPConnectionError, MCPToolError, FetchPRError, CheckoutError, StaticScanError,
-                LLMError, PublishError)
+                LLMError, PublishError, PreparedFileError)
 SEVERITIES = ("high", "medium", "low")
 
 
@@ -63,6 +80,9 @@ NOTHING_TO_PUBLISH = "Nothing to publish."
 REJECTED = "Rejected: nothing was published."
 APPROVED_DRY_RUN = "Approved. Dry run (PUBLISH_DRY_RUN=true): nothing was posted."
 INTERRUPTED_EXIT_CODE = 130  # the usual exit code after Ctrl+C
+PREPARED_NOT_POSTED = "Saved the review to {path} (not posted)."  # 9.1
+PREPARED_NOTHING = "Nothing to post: no review file written."
+POST_DRY_RUN = "Dry run (PUBLISH_DRY_RUN=true): nothing was posted."
 
 
 class NotAllowedError(Exception):
@@ -220,12 +240,26 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("repo", help="the repository, as owner/repo (must be in ALLOWED_REPOS)")
     review.add_argument("pr", type=int, help="the pull request number")
     review.add_argument("--debug", action="store_true", help="also show the dropped findings and why")
+    prepare = commands.add_parser("prepare", help="review one pull request and save the review instead of asking")
+    prepare.add_argument("repo", help="the repository, as owner/repo (must be in ALLOWED_REPOS)")
+    prepare.add_argument("pr", type=int, help="the pull request number")
+    prepare.add_argument("--out", required=True, type=Path, help="folder for review.json and summary.md")
+    post = commands.add_parser("post", help="post a review saved by prepare (a dry run unless PUBLISH_DRY_RUN=false)")
+    post.add_argument("file", type=Path, help="the review.json written by prepare")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "prepare":
+        return _prepare(args, parser)
+    if args.command == "post":
+        return _post(args)
+    return _review(args, parser)
+
+
+def _review(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         pr = parse_pr(args.repo, args.pr)
     except ValueError as exc:
@@ -267,4 +301,74 @@ def main(argv: list[str] | None = None) -> int:
         print(safe(format_dry_run(state["review"]), keep_newlines=True))
     print()
     print(format_stats(llm, monotonic() - started - sum(waited)))
+    return 0
+
+
+def _prepare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """Run the review like `review`, but save the review for approval elsewhere instead of asking (9.1)."""
+    try:
+        pr = parse_pr(args.repo, args.pr)
+    except ValueError as exc:
+        parser.error(str(exc))  # exits with code 2
+
+    setup_logging("INFO")
+    started = monotonic()
+    out_dir: Path = args.out
+    reviews: list[Review] = []
+
+    def save_instead_of_asking(state: ReviewState) -> Approval:
+        reviews.append(build_review(state))  # exactly what publish would build from the paused state
+        return "rejected"  # so the graph ends here: prepare never posts
+
+    try:
+        settings = load_settings()
+        check_allowed(settings, pr)  # before any server starts, as in `review`
+        llm = create_llm(settings)
+        try:
+            clear_outputs(out_dir)
+        except OSError as exc:
+            raise PreparedFileError(f"Cannot use the output folder {out_dir} ({type(exc).__name__}).") from None
+        state = asyncio.run(run_review(settings, pr, llm, save_instead_of_asking))
+    except (NotAllowedError, *KNOWN_ERRORS) as exc:
+        print(f"Error: {safe(str(exc))}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(INTERRUPTED, file=sys.stderr)
+        return INTERRUPTED_EXIT_CODE
+    stats = format_stats(llm, monotonic() - started)
+    review = reviews[-1] if reviews else None
+    print(format_report(state))
+    print()
+    if review is not None:
+        path = write_prepared(out_dir, PreparedReview(pr=pr, head_sha=state["pr_info"].head_sha, review=review))
+        print(PREPARED_NOT_POSTED.format(path=safe(str(path))))
+    else:
+        print(PREPARED_NOTHING)
+    write_summary(out_dir, format_summary(state, review, stats))
+    print()
+    print(stats)
+    return 0
+
+
+def _post(args: argparse.Namespace) -> int:
+    """Post a review saved by `prepare`: exactly that review, once (9.1). A dry run unless PUBLISH_DRY_RUN=false."""
+    setup_logging("INFO")
+    try:
+        settings = load_settings()
+        prepared = read_prepared(args.file)
+        check_allowed(settings, prepared.pr)
+        print(f"{prepared.pr.full_name} PR #{prepared.pr.number}, head {prepared.head_sha[:7]}")
+        if settings.publish_dry_run:
+            print(safe(format_dry_run(prepared.review), keep_newlines=True))
+            print(POST_DRY_RUN)
+            return 0
+        token = settings.require("GITHUB_WRITE_TOKEN")
+        posted = asyncio.run(post_review(prepared.pr, prepared.head_sha, prepared.review, token))
+    except (NotAllowedError, *KNOWN_ERRORS) as exc:
+        print(f"Error: {safe(str(exc))}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(INTERRUPTED, file=sys.stderr)
+        return INTERRUPTED_EXIT_CODE
+    print(f"Published: {safe(posted.url)}")
     return 0

@@ -41,6 +41,12 @@
   Code Analysis server, a full PR #7 review from the cache, the `ALLOWED_REPOS` refusal), checked by a test.
 - **Done:** Sub-phase 8.5 (demo script and resume bullets, both approved by you). **Phase 8 complete; the project
   is complete.** Final interview questions asked.
+- **Phase 9 (GitHub Action deployment) added to PROJECT_SPEC.md (2026-12-25, your plan approval):** 3 sub-phases,
+  9.1 non-interactive mode, 9.2 reusable workflow tested on demo-repo, 9.3 v1 release and README. Your answers:
+  check GitHub's docs for the called workflow's own SHA, else a `reviewer-ref` input; default `pull_request` events
+  plus a concurrency group per PR; public repos only; fork PRs covered by the README and the YAML test only; I write
+  the demo-repo files, you push; artifacts kept 7 days, and the README says summaries and artifacts are public.
+- **Done:** Sub-phase 9.1 (non-interactive mode): `prepare` and `post`.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1014,6 +1020,34 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 9.1: Non-interactive mode (done)
+- **Built:** two new commands; the `review` command, the graph, the nodes, the prompts and the publisher are
+  unchanged.
+  - `python -m reviewer prepare <owner/repo> <pr> --out DIR`: the same checks as `review` before anything starts
+    (settings, `ALLOWED_REPOS`, LLM key), then old `review.json`/`summary.md` in `DIR` are deleted (a stale review
+    can never be posted), then the unchanged graph runs. At the approval pause its `ask` builds the review with
+    `build_review(state)` (what publish would build) and answers `"rejected"`, so the graph ends: **prepare never
+    posts.** Writes `review.json` (PR, head SHA, review) only when there is a review, and `summary.md` always.
+  - `python -m reviewer post <review.json>`: reads the file (2 MiB limit, strict model, one-line errors that name
+    the bad fields, never the contents), checks `ALLOWED_REPOS`, then prints it (dry run, the default) or, with
+    `PUBLISH_DRY_RUN=false` and `GITHUB_WRITE_TOKEN`, calls the existing `post_review()` (one request, COMMENT).
+- **Files:** `reviewer/ci.py` (new: `PreparedReview`, `PreparedFileError`, read/write, `format_summary`),
+  `reviewer/cli.py` (subcommands; `main()` now dispatches; the `review` body became `_review()` without moving or
+  changing a line: the diff is additions only), `tests/test_ci.py` (new, 15 tests), `tests/test_cli.py` (13 tests
+  and their imports added; no existing test changed).
+- **summary.md:** a header (repo, PR, the PR title escaped with `plain()`, head SHA, CI, LLM counters), then the
+  review body and every inline comment exactly as posted. A test checks the posted request's body and comments
+  appear word for word in `summary.md`.
+- **Review results unchanged:** only the approval callback differs, and it runs after validate. The prompt-freeze
+  test passes (fingerprint unchanged).
+- **Tests:** 1112 passed, 0 skipped. ruff clean on the project code (the fixtures' planted issues aside). bandit:
+  the 6 known Low findings (B404/B603, `subprocess` in `lint.py`, `security.py`, `checkout.py`), none in new code.
+- **Live check (2026-12-25), output in the scratchpad, outside the repo:** `prepare Himanshi0665/demo-repo 1`:
+  B608 at `shop/catalog.py:55`, the LLM's repeat dropped as a duplicate, **`LLM groq openai/gpt-oss-120b: 0
+  call(s) (+1 from cache), 0 tokens`**. `post` (dry run from `.env`) printed the same review, nothing posted.
+- **Note for 9.2:** in CI the PR's CI status will usually be `pending` (demo-repo's tests and this run are still
+  going); it is part of the investigate message, an input difference, not a logic change.
 
 ## Phase 8 summary
 The project is documented and public. `docs/architecture.md` has two Mermaid diagrams whose flow a test checks
@@ -2665,9 +2699,11 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-The project is complete (Phases 0-8). Left for you, outside the sub-phases:
+- **Sub-phase 9.2** (reusable workflow, tested on demo-repo), after your go-ahead.
+
+Phases 0-8 are complete. Left for you, outside the sub-phases:
 - Record the 2-minute demo with `docs/demo_script.md` (one practice run by hand first, in Git Bash).
-- Push the 8.5 commit; check that `docs/demo_script.md` renders on GitHub (the 8.4 commit is already pushed).
+- Check that `docs/demo_script.md` renders on GitHub (the 8.5 commit is pushed).
 - Both tokens expire on 2027-03-22: renew them before any later run (`docs/github_server.md`, 6.4 lesson: prove a
   write permission with a write).
 - Any Future Work version (RESULTS.md F1-F7) must be evaluated on new held-out PRs, not on #4-#15. Gemini stays

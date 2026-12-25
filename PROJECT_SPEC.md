@@ -562,6 +562,46 @@ Rough time: ~3–3.5 weeks at 4–6 hours/day.
 
 ---
 
+### PHASE 9: GitHub Action deployment
+
+Scope: **only** the GitHub Action (no Docker, no web UI, no new reviewer features). Public repos only. The frozen
+prompts and the reviewer's logic do not change, so the eval results stay valid. Trigger: `pull_request` (never
+`pull_request_target`); PRs from forks are skipped. The PR's code is never run on the runner; no LLM cache in CI.
+
+**9.1 Non-interactive mode**
+- Goal: run the review without the terminal prompt, and post a saved review later.
+- Build: `python -m reviewer prepare <owner/repo> <pr> --out DIR` runs the unchanged graph; at the approval pause it
+  saves `review.json` (repo, PR number, head SHA, the review from `build_review()`) and `summary.md` (exactly the
+  escaped markdown that would be posted), then answers "rejected". `python -m reviewer post <review.json>` checks
+  the file, `ALLOWED_REPOS` and `PUBLISH_DRY_RUN` (still true by default) and calls the existing `post_review()`.
+  The `review` command is unchanged.
+- Done when: all tests pass, including the prompt-freeze test; `prepare` on demo PR #1 writes both files; `post` in
+  a dry run prints that review with no HTTP call (tested); the posted body equals what `summary.md` shows (tested).
+
+**9.2 Reusable workflow, tested on demo-repo**
+- Goal: the reviewer runs on GitHub's runner on every PR, and posts only after a person approves.
+- Build: `.github/workflows/review.yml` (`workflow_call`, secret `GROQ_API_KEY`). Job `prepare` (GITHUB_TOKEN
+  read-only): Code-Reviewer's own code, `uv sync --frozen`, GitHub's MCP server binary pinned and sha256-checked,
+  `prepare` with `ALLOWED_REPOS` = the current repo, `PUBLISH_DRY_RUN=true`, `LLM_CACHE=false`; the review as an
+  artifact (retention 7 days) and in the job summary. Job `publish`: environment `code-review` (required
+  reviewer), only `pull-requests: write`, runs `post` on the artifact. Actions pinned by commit SHA; a concurrency
+  group per PR; both jobs skip fork PRs. Check GitHub's docs for the called workflow's own SHA; if none, a
+  `reviewer-ref` input. `tests/test_workflow.py` checks these rules in the YAML. In demo-repo: a caller workflow
+  and a new test PR (not #1-15, `labels.yaml` unchanged).
+- Done when: on the test PR, `prepare` passes and shows the review in the job summary; `publish` waits for
+  approval; a rejection posts nothing; an approval posts exactly one COMMENT review equal to the artifact; the job
+  logs show the planned token permissions.
+
+**9.3 v1 release and README**
+- Goal: any team can use it with a small workflow file.
+- Build: the `v1` tag (I push it); demo-repo's caller switched to `@v1`; a README section "Use it in your repo"
+  (caller file, secret, environment, pinning a commit SHA instead of `@v1`, fork PRs, `ALLOWED_REPOS` and the dry
+  run in the Action, privacy, Groq's free-tier limits, and that job summaries and artifacts in a public repo are
+  visible to everyone, even for rejected reviews); Sections 2 and 10 of this file updated.
+- Done when: a run with `@v1` works on demo-repo; I approve the README section; all tests pass.
+
+---
+
 ## 10. Future Work (README only; do not build)
 
 - Web UI (FastAPI backend + simple frontend) to view and approve reviews
