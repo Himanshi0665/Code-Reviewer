@@ -49,8 +49,8 @@
 - **Done:** Sub-phase 9.1 (non-interactive mode): `prepare` and `post`.
 - **Done:** Sub-phase 9.2 (reusable workflow): live test on demo-repo PR #16 passed (rejected run posted nothing, a
   waiting run was cancelled by a newer push, the approved run posted exactly the artifact's review).
-- **In progress:** Sub-phase 9.3 (v1 release and README): built, waiting for your approval of the README section;
-  then the commit, the `v1` and `v1.0.0` tags, demo-repo's caller on `@v1` and a confirming run (D) on PR #16.
+- **Done:** Sub-phase 9.3 (v1 release and README): `v1` and `v1.0.0` on `172d145`, demo-repo on `@v1`, run D on
+  PR #16 approved and posted exactly its artifact. **Phase 9 complete.**
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1025,7 +1025,7 @@
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
 
-## Sub-phase 9.3: v1 release and README (built; release pending)
+## Sub-phase 9.3: v1 release and README (done)
 - **Docs checked (2026-12-25, rule 0.3):** GitHub's "Dependabot on GitHub Actions" reference: for runs started by
   Dependabot (`pull_request` and others) "Actions secrets are not available" and "these restrictions apply even if
   the workflow is re-run by a different actor". So without a skip, `prepare` failed on every Dependabot PR (no
@@ -1045,6 +1045,20 @@
   - PROJECT_SPEC Section 2 (the Action in scope; deployment beyond it and webhooks / a GitHub App out of scope),
     D12 "Changed in Phase 9" note, Section 10 (a GitHub App instead of the webhook). `docs/architecture.md`: one
     sentence; the diagrams unchanged.
+  - Your two additions to "Good to know": nothing to review (the exact `summary.md` lines from `reviewer/ci.py`;
+    prepare exits 0 without `review.json`, so publish is skipped) and failed runs (a 429 after retries or a 400
+    tool-call rejection raise `LLMError`, prepare exits 1; a 403 or "has no required reviewers" in publish).
+- **Release (2026-12-25):** commit `172d145` (1156 tests passed, ruff clean); annotated tags `v1` (may move to
+  backward-compatible fixes) and `v1.0.0` (never moved), both resolving to `172d145`, pushed with `main`.
+  demo-repo `main` `35be09e`: the caller on `@v1`.
+- **Confirming run D (demo-repo PR #16):** started by an empty commit C4 `73ee65e`, made with `git commit-tree`
+  so the PR branch was never checked out (D15). The run's referenced workflow: `review.yml@v1`, `ref:
+  refs/tags/v1`, sha `c55609d` (the annotated tag object, which resolves to `172d145`); both logs: "Reviewer:
+  Himanshi0665/Code-Reviewer at 172d145...". Prepare green, Groq 3 calls (0 from cache), 3,573 tokens. **You
+  approved**; publish: `Actions: read, Metadata: read, PullRequests: write`, "1 required reviewer(s);
+  administrators can bypass: no", then review `6507731103` by `github-actions[bot]`, COMMENTED, commit `73ee65e`,
+  body and 3 inline comments identical to the artifact. PR #16 now has 2 reviews (9.2 and 9.3); the README links
+  the 9.2 one. The LLM rated `missing_test` low this time (medium in run C): model variation, same code.
 
 ## Sub-phase 9.2: Reusable workflow, tested on demo-repo (done)
 - **Docs checked (2026-12-25, rule 0.3):** reusable workflows (ref may be a SHA, tag or branch; secrets declared under
@@ -2792,7 +2806,7 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- **Sub-phase 9.3:** your approval of the README section, then the release steps above.
+- **Phase 9 complete.** Phase 9 interview questions next; nothing else is planned (Future Work only).
 
 Phases 0-8 are complete. Left for you, outside the sub-phases:
 - Record the 2-minute demo with `docs/demo_script.md` (one practice run by hand first, in Git Bash).
