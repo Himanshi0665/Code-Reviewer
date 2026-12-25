@@ -2,7 +2,8 @@
 
 The workflow is checked as data (parsed YAML), so a change that weakens a rule fails here before it reaches GitHub.
 Fork PRs are covered by these rules only (your answer 4 in the Phase 9 plan): GitHub gives them no secrets and a
-read-only token, and both jobs skip them.
+read-only token, and both jobs skip them. Dependabot PRs (9.3) get only Dependabot secrets, even when a person re-runs
+them, so both jobs skip them too, by the PR's author (github.actor changes on a re-run).
 """
 
 import re
@@ -18,6 +19,7 @@ DATA = yaml.safe_load(TEXT)
 JOBS = DATA["jobs"]
 PREPARE, PUBLISH = JOBS["prepare"], JOBS["publish"]
 SAME_REPO_ONLY = "github.event.pull_request.head.repo.full_name == github.repository"
+NOT_DEPENDABOT = "github.event.pull_request.user.login != 'dependabot[bot]'"
 ENVIRONMENT = "code-review"
 
 
@@ -53,9 +55,16 @@ def test_never_pull_request_target():
     assert not any("pull_request_target" in line for line in code)
 
 
-def test_both_jobs_skip_fork_prs():
-    assert PREPARE["if"] == f"github.event_name == 'pull_request' && {SAME_REPO_ONLY}"
-    assert SAME_REPO_ONLY in PUBLISH["if"]
+def test_both_jobs_skip_fork_and_dependabot_prs():
+    assert PREPARE["if"] == f"github.event_name == 'pull_request' && {SAME_REPO_ONLY} && {NOT_DEPENDABOT}"
+    assert PUBLISH["if"] == f"needs.prepare.outputs.has_review == 'true' && {SAME_REPO_ONLY} && {NOT_DEPENDABOT}"
+
+
+@pytest.mark.parametrize("job", ["prepare", "publish"])
+def test_dependabot_is_skipped_by_the_pr_author_not_the_actor(job):
+    condition = JOBS[job]["if"]
+    assert NOT_DEPENDABOT in condition
+    assert "github.actor" not in condition  # a person re-running a Dependabot run would not be skipped
 
 
 @pytest.mark.parametrize("step", [s for s in all_steps() if "uses" in s], ids=lambda s: s["uses"].split("@")[0])

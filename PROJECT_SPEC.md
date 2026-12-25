@@ -75,7 +75,9 @@ It is measured with an **evaluation** on PRs with planted bugs (recall, precisio
 
 ### In scope
 - Python files only
-- CLI only (no web UI)
+- CLI and a GitHub Action (no web UI)
+- A GitHub Action (reusable workflow) that runs on PRs and posts only after approval in a GitHub Environment
+  (Phase 9; public repos only)
 - Read-only MCP servers
 - Human approval before publishing
 - Evaluation on a demo repo with planted bugs
@@ -84,14 +86,14 @@ It is measured with an **evaluation** on PRs with planted bugs (recall, precisio
 ### Out of scope (do NOT build; listed in README as Future Work)
 - Web UI / FastAPI backend
 - Docker for this project's code
-- GitHub webhooks / automatic triggers
+- GitHub webhooks or a GitHub App
 - Languages other than Python
 - Building my own GitHub MCP server
 - Any write tools inside MCP servers
 - Running the reviewed repo's code or tests
 - Baseline comparison (single LLM call vs agent)
 - Integration with my spanIQ observability project
-- Deployment
+- Deployment beyond the GitHub Action (servers, Docker images)
 
 ---
 
@@ -110,7 +112,7 @@ It is measured with an **evaluation** on PRs with planted bugs (recall, precisio
 | D9 | Validate all findings in **one batched LLM call** | Fewer requests |
 | D10 | **LLM response cache** for development (toggle with `LLM_CACHE`) | Saves free-tier requests while testing |
 | D11 | **Publishing is outside MCP**, uses a **separate write token**, runs only after explicit approval, only on allowed repos, dry-run by default | Both MCP servers stay read-only; safety |
-| D12 | **CLI only:** `python -m reviewer review <owner/repo> <pr_number>` | Saves time; the agent is the impressive part. UI is future work |
+| D12 | **CLI only:** `python -m reviewer review <owner/repo> <pr_number>` | Saves time; the agent is the impressive part. UI is future work Changed in Phase 9: also a GitHub Action (reusable workflow, `prepare` and `post`), approved in a GitHub Environment; see PROGRESS.md. |
 | D13 | Python files only | Keeps `ast` tools simple; realistic scope |
 | D14 | PR content (code, comments, descriptions) is **untrusted data**. The LLM is told never to follow instructions found inside it | Prompt-injection defense; approval gate is the final defense |
 | D15 | Never execute reviewed code; static analysis only (bandit, ruff, `ast`) | Running a stranger's code is dangerous |
@@ -605,7 +607,7 @@ prompts and the reviewer's logic do not change, so the eval results stay valid. 
 ## 10. Future Work (README only; do not build)
 
 - Web UI (FastAPI backend + simple frontend) to view and approve reviews
-- GitHub webhook to trigger reviews automatically on new PRs
+- A GitHub App instead of the Action (its own identity and permissions, also for private repos)
 - Docker image
 - Baseline comparison: single LLM call vs agent
 - Monitoring the reviewer with my spanIQ observability framework

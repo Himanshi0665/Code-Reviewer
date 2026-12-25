@@ -106,7 +106,9 @@ flowchart TD
   `get_changed_functions`, `find_callers` and `find_tests_for` (Python `ast`). It knows nothing about GitHub and
   only reads a folder inside `WORKSPACE_DIR`, so it can be tested on any folder and used from Claude Code too.
 - **A LangGraph graph with 7 steps**, the first three without an LLM: cheap, fast and predictable.
-- **CLI only, Python files only:** the agent is the interesting part, and Python keeps the `ast` tools simple.
+- **A CLI and a GitHub Action, Python files only:** no web UI, because the agent is the interesting part, and Python
+  keeps the `ast` tools simple. The Action is a reusable workflow that posts only after approval
+  ([Use it in your repo](#use-it-in-your-repo)).
 
 **The LLM**
 
@@ -196,6 +198,100 @@ $env:PUBLISH_DRY_RUN="false"; uv run python -m reviewer review owner/repo 7; Rem
 - The evaluation: `uv run python -m evals.run_eval` (runs the graph on every labeled PR, never publishes),
   `uv run python -m evals.metrics <results file>` and `uv run python -m evals.compare <file> <file>`.
 
+## Use it in your repo
+
+The reviewer also runs as a GitHub Action on every pull request, on GitHub's runner. It prepares the review, then
+waits: **nothing is posted until a person you chose approves it.** You need a **public repository** (the approval
+step uses an environment with required reviewers, and only public repositories are supported) and a Groq API key.
+Only the PR's Python files are reviewed.
+
+**Live example:** [the review it posted on demo-repo PR #16](https://github.com/Himanshi0665/demo-repo/pull/16#pullrequestreview-6507438171),
+after an approval in the Action.
+
+**1. Create the `code-review` environment first.** Settings → Environments → New environment, named `code-review`:
+
+- **Required reviewers:** add the people who may approve a review.
+- **Prevent self-review:** leave it off if you review your own PRs alone; turn it on in a team, so the person who
+  pushed cannot approve the review of their own change.
+- **Untick "Allow administrators to bypass".** Otherwise a repository admin can post without the approval step. This
+  setting is only in the GitHub UI; the REST API has no field for it.
+- **Deployment branches and tags:** No restriction (a PR run's ref is `refs/pull/<n>/merge`, which a branch rule
+  would not match).
+
+Do this before adding the workflow file. If the environment is missing, GitHub creates it on the first run with no
+rules; the publish job then sees that no reviewer is required and stops before posting.
+
+**2. Add the Groq key.** Settings → Secrets and variables → Actions → New repository secret: `GROQ_API_KEY`.
+
+**3. Add the workflow file** `.github/workflows/code-review.yml`:
+
+```yaml
+name: Code review
+
+on:
+  pull_request:   # never pull_request_target
+
+permissions: {}
+
+jobs:
+  review:
+    permissions:
+      actions: read         # the publish job checks that code-review requires a reviewer
+      checks: read          # the PR's CI status, part of what the reviewer reads
+      contents: read
+      pull-requests: write  # used only by the publish job, after approval
+    uses: Himanshi0665/Code-Reviewer/.github/workflows/review.yml@v1
+    secrets:
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+```
+
+A called workflow can only lower these permissions, never raise them: the prepare job gets only `contents`,
+`pull-requests` and `checks` read; the publish job gets `actions: read` and `pull-requests: write`. The setting
+"Allow GitHub Actions to create and approve pull requests" can stay off: the review is a COMMENT, never an approval.
+
+**What happens on each PR:**
+
+1. **Prepare** (read-only token): the reviewer fetches the PR, analyzes it and shows the proposed review in the
+   run's **job summary**, exactly as it would be posted. Nothing is posted.
+2. **Publish** waits for approval: open the run, then **Review deployments** → `code-review`.
+   - **Approve and deploy:** the saved review is posted as one COMMENT review, unchanged.
+   - **Reject:** nothing is posted, and GitHub marks the run as failed.
+3. A new push to the PR cancels the older run, also while it waits for approval, and a new review starts.
+
+**Which version to use:**
+
+| `uses: ...review.yml@` | What you get |
+|---|---|
+| `@v1` | The current release, and later backward-compatible fixes: the `v1` tag is moved to them. |
+| `@v1.0.0` | Exactly this release. This tag is never moved. |
+| `@<full commit SHA>` | The strictest choice: a tag can be moved by the repository owner, a commit cannot change. |
+
+The reviewer's code that runs is always the commit of the workflow file you pinned, so pinning the workflow also
+pins the code. GitHub's MCP server is a pinned version whose sha256 is checked, and every action the workflow uses
+is pinned by commit SHA.
+
+**Good to know:**
+
+- **Nothing to review:** when a PR changes no Python files, or the reviewer finds nothing, prepare is green, the
+  job summary says "No Python files changed in this PR: nothing to review." or "No findings: nothing to post.",
+  and publish is skipped.
+- **Skipped PRs:** PRs from forks (GitHub gives them no secrets and a read-only token) and PRs opened by Dependabot
+  (they get only Dependabot secrets, even when a person re-runs them).
+- **The same gates as the CLI:** `ALLOWED_REPOS` is set to your repository only; the prepare job runs with the dry
+  run on and cannot post; the PR's code is never run, only analyzed; the LLM cache is off.
+- **Everything the review shows is public.** In a public repository, job summaries and artifacts can be seen by
+  anyone, **also for rejected reviews**. The artifact (the saved review) is deleted after 7 days; the job summary
+  stays with the run.
+- **If a run fails:** a red prepare job is most often Groq's rate limit (HTTP 429) or a tool call Groq rejected
+  (HTTP 400); the error is in the log of the step "Review the pull request", and re-running the job usually
+  helps. In a red publish job, a 403 means the caller is missing `actions: read` or `pull-requests: write`, and
+  "has no required reviewers" means `code-review` needs a reviewer; nothing was posted in either case.
+- **Privacy:** the PR's changed code and its text are sent to Groq. Use it only on code you may share.
+- **Cost of one run:** about 3 Groq calls and about 3,500 tokens with `openai/gpt-oss-120b` (measured in three runs
+  on demo-repo). Every push starts a new run, and a cancelled run may already have used its calls. Groq's free-tier
+  limits apply **per organization**, so all repositories using the same Groq account share them: see
+  [Groq's rate limits](https://console.groq.com/docs/rate-limits).
+
 ## Security model
 
 - **Two tokens with different jobs.** The read token (public repositories, read-only) is used only by GitHub's MCP
@@ -254,8 +350,9 @@ finding.
   not recover yet (13 of 30 evaluation reviews).
 - **Changes that only delete lines are invisible:** findings and inline comments need a line on the new side.
 - **`find_callers` and `find_tests_for` match by name,** without type information.
-- **Python only, CLI only, free tiers:** Groq allows about 100 requests a day per model, Gemini 20; Gemini's
-  OpenAI-compatible API is in beta.
+- **Python only, a CLI and a GitHub Action only (no web UI), free tiers:** Groq allows about 100 requests a day per
+  model, Gemini 20; Gemini's OpenAI-compatible API is in beta. The Action supports public repositories only and
+  uses Groq only.
 
 ## Future Work
 
@@ -271,8 +368,8 @@ From the error analysis, first priorities:
 Later: a judge that can see the functions a claim depends on; a judge from another model; repeated runs to measure
 variance; Gemini as a third column when its free tier is available.
 
-Beyond this project: a web UI (FastAPI backend and a simple frontend) to view and approve reviews; a GitHub webhook
-to start reviews on new PRs; a Docker image; a baseline comparison (one LLM call vs the agent); monitoring with my
+Beyond this project: a web UI (FastAPI backend and a simple frontend) to view and approve reviews; a GitHub App
+instead of the Action (its own identity and permissions, also for private repositories); a Docker image; a baseline comparison (one LLM call vs the agent); monitoring with my
 spanIQ observability framework; more languages; and, for a deployed version, login and HTTPS, webhook signature
 checks, a GitHub App instead of personal tokens, a secrets manager, a sandboxed container without network for the
 analysis, per-user rate limits and spending caps, and audit logs of approvals and publishes.
@@ -284,6 +381,7 @@ analysis, per-user rate limits and spending caps, and audit logs of approvals an
 | `reviewer/` | The LangGraph agent: graph, nodes, LLM client, publisher, CLI |
 | `analysis_server/` | The Code Analysis MCP server: tool definitions and the analyzers |
 | `evals/` | Labels, the evaluation runner, metrics, the model comparison and [RESULTS.md](evals/RESULTS.md) |
+| `.github/workflows/` | `review.yml`, the reusable GitHub Action ([Use it in your repo](#use-it-in-your-repo)) |
 | `docs/` | Architecture, setting up the two MCP servers |
 | `tests/` | Over 1,000 tests (`uv run pytest`); ruff and bandit run clean |
 

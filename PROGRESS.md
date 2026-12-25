@@ -49,6 +49,8 @@
 - **Done:** Sub-phase 9.1 (non-interactive mode): `prepare` and `post`.
 - **Done:** Sub-phase 9.2 (reusable workflow): live test on demo-repo PR #16 passed (rejected run posted nothing, a
   waiting run was cancelled by a newer push, the approved run posted exactly the artifact's review).
+- **In progress:** Sub-phase 9.3 (v1 release and README): built, waiting for your approval of the README section;
+  then the commit, the `v1` and `v1.0.0` tags, demo-repo's caller on `@v1` and a confirming run (D) on PR #16.
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1022,6 +1024,27 @@
 - **MCP server: a running tool cannot be cancelled.** A thread "can't be interrupted from outside" (SDK
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
+
+## Sub-phase 9.3: v1 release and README (built; release pending)
+- **Docs checked (2026-12-25, rule 0.3):** GitHub's "Dependabot on GitHub Actions" reference: for runs started by
+  Dependabot (`pull_request` and others) "Actions secrets are not available" and "these restrictions apply even if
+  the workflow is re-run by a different actor". So without a skip, `prepare` failed on every Dependabot PR (no
+  `GROQ_API_KEY`). Groq's rate-limits page: limits "apply at the organization level"; its table is labeled as the
+  Developer plan, so no numbers in the README (your answer 6).
+- **Built:**
+  - `review.yml`: both jobs also skip PRs whose author is `dependabot[bot]` (`github.event.pull_request.user.login`,
+    not `github.actor`, which changes on a re-run). `tests/test_workflow.py`: the two conditions are checked exactly,
+    plus a test that the skip uses the PR author (29 tests). Break-checks: the skip removed from prepare, from
+    publish, and switched to `github.actor`: each caught; the file restored byte for byte.
+  - README section "Use it in your repo": environment first (required reviewer, prevent self-review, untick the
+    admin bypass, UI only), the secret, the caller file with its permissions, what happens on a PR, `@v1` /
+    `@v1.0.0` / a commit SHA, skipped fork and Dependabot PRs, the gates in the Action, public job summaries and
+    artifacts (also for rejected reviews), privacy, the cost of one run (about 3 Groq calls and 3,500 tokens), a
+    link to the 9.2 review on PR #16. Also: "CLI only" reworded in Key design decisions and Limitations, the
+    webhook idea in Future Work replaced by a GitHub App, `.github/workflows/` in the layout table.
+  - PROJECT_SPEC Section 2 (the Action in scope; deployment beyond it and webhooks / a GitHub App out of scope),
+    D12 "Changed in Phase 9" note, Section 10 (a GitHub App instead of the webhook). `docs/architecture.md`: one
+    sentence; the diagrams unchanged.
 
 ## Sub-phase 9.2: Reusable workflow, tested on demo-repo (done)
 - **Docs checked (2026-12-25, rule 0.3):** reusable workflows (ref may be a SHA, tag or branch; secrets declared under
@@ -2769,7 +2792,7 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- **Sub-phase 9.3** (v1 release and README) after your go-ahead. Delete `GITHUB_SETUP_TOKEN` from GitHub and `.env`.
+- **Sub-phase 9.3:** your approval of the README section, then the release steps above.
 
 Phases 0-8 are complete. Left for you, outside the sub-phases:
 - Record the 2-minute demo with `docs/demo_script.md` (one practice run by hand first, in Git Bash).

@@ -30,8 +30,12 @@ env:
 jobs:
   prepare:
     name: Prepare the review (nothing is posted)
-    # PRs from forks get no secrets and a read-only token: skipped.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    # Skipped: PRs from forks (no secrets, a read-only token) and PRs by Dependabot (only Dependabot secrets, even
+    # when a person re-runs them). The PR's author, not github.actor, which changes on a re-run.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -114,7 +118,10 @@ jobs:
   publish:
     name: Post the approved review
     needs: prepare
-    if: needs.prepare.outputs.has_review == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      needs.prepare.outputs.has_review == 'true'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: code-review  # required reviewers: this job waits until a person approves

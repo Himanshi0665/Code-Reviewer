@@ -4,7 +4,9 @@
 
 The reviewer is a LangGraph agent started from the command line. It reads the pull request through GitHub's official
 MCP server, analyzes a local checkout through its own Code Analysis MCP server, asks an LLM to investigate, and posts
-a review only after you approve it.
+a review only after you approve it. It also runs as a GitHub Action on every pull request, where the approval is a
+required reviewer in a GitHub Environment ([Use it in your repo](../README.md#use-it-in-your-repo)); the diagrams
+show the command-line run.
 
 ```mermaid
 flowchart LR
