@@ -47,7 +47,8 @@
   plus a concurrency group per PR; public repos only; fork PRs covered by the README and the YAML test only; I write
   the demo-repo files, you push; artifacts kept 7 days, and the README says summaries and artifacts are public.
 - **Done:** Sub-phase 9.1 (non-interactive mode): `prepare` and `post`.
-- **In progress:** Sub-phase 9.2 (reusable workflow): built and tested offline; **the live test on demo-repo is next** (you push, then approve once and reject once).
+- **Done:** Sub-phase 9.2 (reusable workflow): live test on demo-repo PR #16 passed (rejected run posted nothing, a
+  waiting run was cancelled by a newer push, the approved run posted exactly the artifact's review).
 
 ## Open questions
 - **ANSWERED in 6.4: the rendered HTML is safe (the 6.3 MUST, confirmed on GitHub, 2026-12-23).** GitHub's docs
@@ -1022,7 +1023,7 @@
   cancellation docs). If a client cancels a scan, bandit/ruff keeps running until it finishes or hits its
   60 s timeout (1.2, 1.3), and the result is thrown away. The timeouts cap the cost.
 
-## Sub-phase 9.2: Reusable workflow, tested on demo-repo (built; live test pending)
+## Sub-phase 9.2: Reusable workflow, tested on demo-repo (done)
 - **Docs checked (2026-12-25, rule 0.3):** reusable workflows (ref may be a SHA, tag or branch; secrets declared under
   `on.workflow_call.secrets`; "permissions ... can be only downgraded"; the `github` context is the caller's; the job
   that calls cannot use `environment`). **The called workflow's own SHA exists:** `job.workflow_sha` and
@@ -1062,7 +1063,33 @@
   passed, 0 skipped; ruff clean.
 - **For 9.3 (README):** the caller must grant `actions: read` (for the environment check) besides `contents: read`,
   `pull-requests: write` and `checks: read`; teams must create `code-review` with a required reviewer before the
-  first run (otherwise the check fails the publish job).
+  first run (otherwise the check fails the publish job). A new environment lets administrators bypass by default,
+  and the REST API has no field for it (checked in GitHub's OpenAPI description): untick "Allow administrators to
+  bypass" in the UI.
+- **demo-repo setup (2026-12-25), through the API** with a temporary fine-grained setup token (demo-repo only, used
+  for nothing else; `GITHUB_WRITE_TOKEN` not used). It first lacked Administration write (403, nothing changed); you
+  added it. Created environment `code-review` (required reviewer Himanshi0665, prevent self-review off, no branch
+  restriction); you unticked the admin bypass and the read-back showed `can_admins_bypass: false` before the caller
+  was pushed. Secret `GROQ_API_KEY` sealed with PyNaCl 1.6.2 in a temporary `uv run --with` environment (not a
+  project dependency), never printed. Actions settings were already right (all actions allowed, read-only default
+  token, Actions may not approve PRs). `check-environment` on the real API reply: "1 required reviewer(s);
+  administrators can bypass: no."
+- **Live test (2026-12-25), demo-repo PR #16** (test PR, not an eval PR; #1-15 and `labels.yaml` untouched), caller
+  pinned to `145e04b`:
+  - Run A (#1, C1 `708fb25`): prepare green, **you rejected**; the publish job ran 0 steps on no runner; 0 reviews.
+  - Run B (#2, C2 `3f825f0`): prepare green, publish waiting; pushing C3 **cancelled it** (concurrency cancels a run
+    waiting for approval: open question resolved).
+  - Run C (#3, C3 `903f12f`): **you approved**; one review `6507438171` by `github-actions[bot]`, state COMMENTED,
+    commit `903f12f`; body and all 3 inline comments (`shop/archive.py` lines 9 B602 high, 7 missing test medium,
+    3 B404 low) **identical to the artifact `review.json`** (compared field by field through the API).
+  - Token permissions ("Set up job"): prepare `Checks/Contents/Metadata/PullRequests: read`; publish `Actions: read,
+    Metadata: read, PullRequests: write`. Both logs: "Reviewer: Himanshi0665/Code-Reviewer at 145e04b...". The MCP
+    tarball sha256 `OK`; GitHub's MCP server works with the job's installation token.
+  - COMMENT reviews work with "Allow GitHub Actions to create and approve pull requests" off (open question resolved).
+  - Groq (cache off): A 3 calls 3,438 tokens; B 3 calls 3,296; C 3 calls 3,497; 0 from cache. Artifact expires
+    after 7 days.
+- **Local note:** while `GITHUB_SETUP_TOKEN` is in `.env`, `load_settings()` refuses it (`extra="forbid"`, the error
+  names only the key); it goes away when the key is deleted.
 
 ## Sub-phase 9.1: Non-interactive mode (done)
 - **Built:** two new commands; the `review` command, the graph, the nodes, the prompts and the publisher are
@@ -2742,7 +2769,7 @@ case, including Ctrl+C. Demo PR #1 prints its planted SQL injection (B608 at `sh
 have no static findings (their bugs are for the LLM). 629 tests passing, 0 skipped.
 
 ## Next steps
-- **Sub-phase 9.2 live test** on demo-repo (push order in the 9.2 report), then 9.3 after your go-ahead.
+- **Sub-phase 9.3** (v1 release and README) after your go-ahead. Delete `GITHUB_SETUP_TOKEN` from GitHub and `.env`.
 
 Phases 0-8 are complete. Left for you, outside the sub-phases:
 - Record the 2-minute demo with `docs/demo_script.md` (one practice run by hand first, in Git Bash).
